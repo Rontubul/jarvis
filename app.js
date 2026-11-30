@@ -21,6 +21,8 @@ const state = {
   pending: new Map(),
   seen: null,
   level: 0,
+  spokenText: "",
+  echoUntil: 0,
 };
 
 /* ------------------------------ auth ------------------------------ */
@@ -99,7 +101,7 @@ function speakChunk(text) {
   if (!state.voiceOn || !text) return;
   speakQueue++;
   setMode("speaking");
-  pauseRecognition();
+  state.spokenText = (state.spokenText + " " + text).slice(-600);
   if (state.cloudVoice) {
     // fetch right away (in parallel with earlier sentences), play in order
     const blob = api("/api/tts", { method: "POST", body: JSON.stringify({ text }) })
@@ -164,6 +166,7 @@ function speechDone() {
   if (speakQueue === 0 && !state.busy) afterSpeaking();
 }
 function afterSpeaking() {
+  state.echoUntil = Date.now() + 1500; // late recognition of his last words
   state.followUpUntil = Date.now() + 20000; // keep the conversation going without saying "Jarvis"
   state.voiceAn = null;
   setMode("standby");
@@ -213,11 +216,39 @@ function startRecognition() {
       const t = e.results[i][0].transcript;
       if (e.results[i].isFinal) final += t; else interim += t;
     }
+    const heardNow = (final || interim).trim();
+    const jarvisTalking = speakQueue > 0 || Date.now() < state.echoUntil;
+
+    if (jarvisTalking) {
+      // The mic also hears Jarvis. Ignore anything that is just his own words coming back.
+      if (!heardNow || isEcho(heardNow)) return;
+      const n = words(heardNow).length;
+      const urgent = /\b(stop|wait|hold on|hang on|jarvis|enough|quiet|no no)\b/i.test(heardNow);
+      if (!(urgent || n >= 3 || (final && n >= 2))) return; // too short to be sure it's you
+      if (speakQueue > 0) bargeIn();
+    }
+
     const awake = Date.now() < state.followUpUntil;
     if (interim && (awake || /jarvis/i.test(interim))) { $("heard").textContent = interim; setMode("listening"); }
     if (final) handleUtterance(final.trim());
   };
   try { rec.start(); } catch {}
+}
+function words(t) { return String(t || "").toLowerCase().replace(/[^a-z0-9' ]+/g, " ").split(/\s+/).filter(Boolean); }
+/** True when what the mic heard is mostly words Jarvis just said (his voice leaking into the mic). */
+function isEcho(heard) {
+  const h = words(heard);
+  if (!h.length) return true;
+  const spoken = new Set(words(state.spokenText));
+  const hits = h.filter((w) => spoken.has(w)).length;
+  return hits / h.length >= 0.6;
+}
+/** You started talking over Jarvis: he goes quiet immediately and listens. */
+function bargeIn() {
+  haltVoice();
+  state.followUpUntil = Date.now() + 20000;
+  setMode("listening");
+  addActivity("info", "Interrupted — listening");
 }
 function pauseRecognition() { if (!rec) return; recPaused = true; try { rec.abort(); } catch {} updateMicPill(); }
 function resumeRecognition() { if (!rec || state.muted) return; recPaused = false; try { rec.start(); } catch {} updateMicPill(); }
@@ -238,7 +269,8 @@ function handleUtterance(text) {
   const awake = Date.now() < state.followUpUntil;
   if (!wake && !awake) return; // background conversation — ignore
   let cmd = wake ? text.slice(wake.index + wake[0].length).trim() : text;
-  if (/^(stop|quiet|shut up|enough)\b/i.test(cmd)) return stopSpeaking();
+  if (state.busy && !wake && words(cmd).length < 2) return; // a stray "uh" shouldn't cancel what he's working on
+  if (/^(stop|quiet|shut up|enough|wait|hold on|hang on|never ?mind|ok that's enough)\W*$/i.test(cmd)) { cancelAsk(); return stopSpeaking(); }
   if (state.pending.size && YES.test(cmd)) return confirmLatest(true);
   if (state.pending.size && NO.test(cmd)) return confirmLatest(false);
   if (!cmd) { state.followUpUntil = Date.now() + 8000; $("heard").textContent = "Yes, sir?"; say("Sir?"); return; }
@@ -266,9 +298,22 @@ async function startMeter() {
 }
 
 /* ------------------------------ conversation ------------------------------ */
+let askGen = 0, askCtl = null;
+function cancelAsk() {
+  if (!state.busy) return;
+  askGen++;
+  try { askCtl?.abort(); } catch {}
+  state.busy = false;
+  // drop the unanswered question so the history stays clean
+  if (state.history[state.history.length - 1]?.role === "user") state.history.pop();
+}
 async function ask(text, { silentHeard = false } = {}) {
-  if (state.busy) { addActivity("alert", "Still working on the last request…"); return; }
+  if (state.busy) cancelAsk(); // you changed your mind mid-answer: drop the old request
+  const myGen = ++askGen;
+  askCtl = new AbortController();
   state.busy = true;
+  state.spokenText = "";
+  state.followUpUntil = Date.now() + 30000; // you can correct him while he works, no wake word needed
   stopSpeakingQuiet();
   archiveTurn();
   clearStage();
@@ -280,13 +325,14 @@ async function ask(text, { silentHeard = false } = {}) {
   let reply = "";
   const tools = new Map();
   try {
-    const res = await api("/api/chat", { method: "POST", body: JSON.stringify({ messages: state.history.slice(-24) }) });
+    const res = await api("/api/chat", { method: "POST", signal: askCtl.signal, body: JSON.stringify({ messages: state.history.slice(-24) }) });
     if (!res.ok || !res.body) throw new Error((await res.json().catch(() => ({}))).error || `HTTP ${res.status}`);
     const reader = res.body.getReader();
     const dec = new TextDecoder();
     let buf = "";
     for (;;) {
       const { value, done } = await reader.read();
+      if (myGen !== askGen) { try { reader.cancel(); } catch {} return; }
       if (done) break;
       buf += dec.decode(value, { stream: true });
       let nl;
@@ -294,6 +340,7 @@ async function ask(text, { silentHeard = false } = {}) {
         const line = buf.slice(0, nl); buf = buf.slice(nl + 1);
         if (!line.trim()) continue;
         const ev = JSON.parse(line);
+        if (myGen !== askGen) break;
         if (ev.type === "text") { reply += ev.delta; $("said").textContent = reply; speaker.push(ev.delta); }
         else if (ev.type === "tool_start") tools.set(ev.id, addActivity("run", toolLabel(ev.name, ev.input)));
         else if (ev.type === "tool_done") finishActivity(tools.get(ev.id), ev.ok, ev.error);
@@ -305,12 +352,14 @@ async function ask(text, { silentHeard = false } = {}) {
     speaker.flush();
     state.history.push({ role: "assistant", content: reply.trim() || "(done)" });
   } catch (e) {
+    if (myGen !== askGen || e.name === "AbortError") return; // interrupted on purpose
     const msg = `I hit a problem: ${e.message}`;
     $("said").textContent = msg;
     speakChunk(msg);
     state.history.pop();
     addActivity("err", e.message);
   } finally {
+    if (myGen !== askGen) return;
     state.busy = false;
     sessionStorage.setItem("jarvis_history", JSON.stringify(state.history.slice(-30)));
     if (speakQueue === 0) afterSpeaking();
