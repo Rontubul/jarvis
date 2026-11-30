@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>J.A.R.V.I.S.</title>
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><circle cx='50' cy='50' r='40' fill='none' stroke='%233ef2ff' stroke-width='8'/><circle cx='50' cy='50' r='16' fill='%233ef2ff'/></svg>" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link href="https://fonts.googleapis.com/css2?family=Rajdhani:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+  <link rel="stylesheet" href="/hud.css" />
+</head>
+<body>
+  <div class="grid-bg"></div>
+  <div class="scanline"></div>
+
+  <!-- Sign-in -->
+  <section id="login" class="overlay hidden">
+    <form id="login-form" class="glass login-card">
+      <div class="brand big">J.A.R.V.I.S.</div>
+      <p class="muted">Sign in with your dispatch CRM login.</p>
+      <input id="login-email" type="email" placeholder="Email" autocomplete="username" required />
+      <input id="login-pass" type="password" placeholder="Password" autocomplete="current-password" required />
+      <button type="submit" class="btn primary">Authenticate</button>
+      <p id="login-err" class="err"></p>
+    </form>
+  </section>
+
+  <!-- Start (browsers need one click before the mic and the voice can run) -->
+  <section id="boot" class="overlay hidden">
+    <button id="boot-btn" class="boot-btn">
+      <span class="boot-ring"></span>
+      <span class="boot-label">INITIALIZE</span>
+    </button>
+    <p id="boot-note" class="muted tcenter"></p>
+  </section>
+
+  <header class="topbar">
+    <div class="brand">J.A.R.V.I.S.<span class="sub">operations</span></div>
+    <div id="clock" class="clock"></div>
+    <div class="status">
+      <span id="mic-state" class="pill">MIC OFF</span>
+      <button id="mute-btn" class="pill btn-pill" title="Mute / unmute the mic (M)">MUTE</button>
+      <button id="tg-btn" class="pill btn-pill" title="Connect Jarvis to Telegram">TELEGRAM</button>
+      <button id="voice-btn" class="pill btn-pill" title="Voice on / off (V)">VOICE ON</button>
+    </div>
+  </header>
+
+  <main class="layout">
+    <aside class="col left">
+      <div class="glass block">
+        <h3>Operations</h3>
+        <div id="ops" class="tiles"></div>
+      </div>
+      <div class="glass block">
+        <h3>AI calling</h3>
+        <div id="ai" class="tiles small"></div>
+        <div id="runs"></div>
+      </div>
+    </aside>
+
+    <section class="center">
+      <div id="core-wrap" class="core-wrap">
+        <canvas id="core" width="520" height="520"></canvas>
+        <div id="core-label" class="core-label">STANDBY</div>
+      </div>
+      <div id="transcript" class="transcript">
+        <div id="heard" class="heard"></div>
+        <div id="said" class="said"></div>
+      </div>
+      <div id="stage" class="stage"></div>
+      <form id="cmd" class="cmd glass">
+        <span class="prompt">&gt;</span>
+        <input id="cmd-input" placeholder='Say "Jarvis, …" or type here' autocomplete="off" />
+        <button class="btn" type="submit">Send</button>
+      </form>
+    </section>
+
+    <aside class="col right">
+      <div class="glass block grow">
+        <h3>Activity</h3>
+        <div id="activity" class="activity"></div>
+      </div>
+      <div class="glass block">
+        <h3>Open loops</h3>
+        <div id="loops" class="loops"></div>
+      </div>
+    </aside>
+  </main>
+
+  <div id="confirms" class="confirms"></div>
+
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

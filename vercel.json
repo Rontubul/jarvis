@@ -1,0 +1,10 @@
+{
+  "functions": { "api/chat.ts": { "maxDuration": 300 }, "api/telegram.ts": { "maxDuration": 300 } },
+  "headers": [
+    { "source": "/(.*)", "headers": [
+      { "key": "Permissions-Policy", "value": "microphone=(self)" },
+      { "key": "X-Frame-Options", "value": "DENY" },
+      { "key": "Referrer-Policy", "value": "no-referrer" }
+    ] }
+  ]
+}

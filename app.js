@@ -1,0 +1,538 @@
+import { createClient } from "https://esm.sh/@supabase/supabase-js@2.119.2";
+
+/* ================================================================== *
+ *  J.A.R.V.I.S. HUD — voice in (browser speech recognition, free),
+ *  voice out (browser speech synthesis, free), Claude does the thinking.
+ * ================================================================== */
+
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
+const fmtTime = (d = new Date()) => d.toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit" });
+
+const state = {
+  sb: null,
+  token: null,
+  history: JSON.parse(sessionStorage.getItem("jarvis_history") || "[]"),
+  mode: "standby", // standby | listening | thinking | speaking
+  muted: false,
+  voiceOn: localStorage.getItem("jarvis_voice") !== "off",
+  followUpUntil: 0,
+  busy: false,
+  pending: new Map(),
+  seen: null,
+  level: 0,
+};
+
+/* ------------------------------ auth ------------------------------ */
+async function init() {
+  const cfg = await fetch("/api/config").then((r) => r.json());
+  if (cfg.missing?.length) addActivity("alert", `Setup: add ${cfg.missing.join(", ")} in Vercel`);
+  state.sb = createClient(cfg.crmUrl, cfg.crmAnonKey, { auth: { persistSession: true, storageKey: "jarvis-auth" } });
+  const { data } = await state.sb.auth.getSession();
+  state.sb.auth.onAuthStateChange((_e, session) => { state.token = session?.access_token ?? null; });
+  if (data.session) { state.token = data.session.access_token; showBoot(); }
+  else $("login").classList.remove("hidden");
+}
+
+$("login-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  $("login-err").textContent = "";
+  const { data, error } = await state.sb.auth.signInWithPassword({ email: $("login-email").value.trim(), password: $("login-pass").value });
+  if (error) return ($("login-err").textContent = error.message);
+  state.token = data.session.access_token;
+  $("login").classList.add("hidden");
+  showBoot();
+});
+
+async function api(path, opts = {}) {
+  const { data } = await state.sb.auth.getSession();
+  state.token = data.session?.access_token ?? state.token;
+  const res = await fetch(path, { ...opts, headers: { ...(opts.headers || {}), authorization: `Bearer ${state.token}`, "content-type": "application/json" } });
+  if (res.status === 401) { $("login").classList.remove("hidden"); throw new Error("Signed out"); }
+  return res;
+}
+
+function showBoot() {
+  const hasSR = !!(window.SpeechRecognition || window.webkitSpeechRecognition);
+  $("boot-note").textContent = hasSR ? "Click to bring Jarvis online — mic and voice start after this." : "Voice input needs Chrome or Edge. You can still type, and Jarvis will still speak.";
+  $("boot").classList.remove("hidden");
+}
+
+$("boot-btn").addEventListener("click", async () => {
+  $("boot").classList.add("hidden");
+  speechSynthesis.getVoices();
+  startMeter();
+  startRecognition();
+  pulse();
+  setInterval(pulse, 45_000);
+  const today = new Date().toDateString();
+  if (localStorage.getItem("jarvis_briefed") !== today) {
+    localStorage.setItem("jarvis_briefed", today);
+    ask("Good to see you. Give me the briefing — what needs my attention right now?", { silentHeard: true });
+  } else {
+    say("Online and listening, sir.");
+  }
+});
+
+/* ------------------------------ voice out ------------------------------ */
+let voice = null;
+function pickVoice() {
+  const vs = speechSynthesis.getVoices();
+  const prefs = [/Google UK English Male/i, /Ryan.*Natural/i, /Thomas.*Natural/i, /^Daniel/i, /Arthur/i, /en-GB.*Male/i, /Microsoft George/i];
+  for (const p of prefs) { const v = vs.find((x) => p.test(x.name)); if (v) return v; }
+  return vs.find((v) => v.lang === "en-GB") || vs.find((v) => v.lang?.startsWith("en")) || null;
+}
+speechSynthesis.onvoiceschanged = () => { voice = pickVoice(); };
+
+let speakQueue = 0;
+function speakChunk(text) {
+  if (!state.voiceOn || !text.trim()) return;
+  const u = new SpeechSynthesisUtterance(text.replace(/[*_#`]/g, ""));
+  u.voice = voice || pickVoice();
+  u.rate = 1.04; u.pitch = 0.92;
+  speakQueue++;
+  setMode("speaking");
+  pauseRecognition();
+  u.onend = u.onerror = () => {
+    speakQueue = Math.max(0, speakQueue - 1);
+    if (speakQueue === 0 && !state.busy) afterSpeaking();
+  };
+  speechSynthesis.speak(u);
+}
+function afterSpeaking() {
+  state.followUpUntil = Date.now() + 9000; // answer without saying "Jarvis" for a few seconds
+  setMode("standby");
+  resumeRecognition();
+}
+function stopSpeaking() { speechSynthesis.cancel(); speakQueue = 0; if (!state.busy) afterSpeaking(); }
+function say(text) { $("said").textContent = text; speakChunk(text); if (!state.voiceOn) afterSpeaking(); }
+
+// Speak streamed text sentence by sentence so Jarvis starts talking right away.
+function makeSentenceSpeaker() {
+  let buf = "";
+  return {
+    push(delta) {
+      buf += delta;
+      const m = buf.match(/^([\s\S]*?[.!?])(\s+)([\s\S]*)$/);
+      if (m && m[1].length > 12) { speakChunk(m[1]); buf = m[3]; }
+    },
+    flush() { if (buf.trim()) speakChunk(buf); buf = ""; },
+  };
+}
+
+/* ------------------------------ voice in ------------------------------ */
+const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+let rec = null, recWanted = false, recPaused = false;
+
+function startRecognition() {
+  if (!SR) { $("mic-state").textContent = "NO MIC (use Chrome)"; return; }
+  rec = new SR();
+  rec.continuous = true;
+  rec.interimResults = true;
+  rec.lang = "en-US";
+  recWanted = true;
+  rec.onstart = () => updateMicPill();
+  rec.onend = () => { updateMicPill(); if (recWanted && !recPaused && !state.muted) setTimeout(() => { try { rec.start(); } catch {} }, 250); };
+  rec.onerror = (e) => { if (e.error === "not-allowed") { $("mic-state").textContent = "MIC BLOCKED"; recWanted = false; } };
+  rec.onresult = (e) => {
+    let interim = "", final = "";
+    for (let i = e.resultIndex; i < e.results.length; i++) {
+      const t = e.results[i][0].transcript;
+      if (e.results[i].isFinal) final += t; else interim += t;
+    }
+    const awake = Date.now() < state.followUpUntil;
+    if (interim && (awake || /jarvis/i.test(interim))) { $("heard").textContent = interim; setMode("listening"); }
+    if (final) handleUtterance(final.trim());
+  };
+  try { rec.start(); } catch {}
+}
+function pauseRecognition() { if (!rec) return; recPaused = true; try { rec.abort(); } catch {} updateMicPill(); }
+function resumeRecognition() { if (!rec || state.muted) return; recPaused = false; try { rec.start(); } catch {} updateMicPill(); }
+function updateMicPill() {
+  const p = $("mic-state");
+  if (!SR) return;
+  if (state.muted) { p.textContent = "MUTED"; p.className = "pill warn"; }
+  else if (recPaused) { p.textContent = "MIC PAUSED"; p.className = "pill"; }
+  else { p.textContent = "LISTENING"; p.className = "pill on"; }
+}
+
+const YES = /^(yes|yeah|yep|confirm(ed)?|do it|go ahead|proceed|approved?|affirmative|make it so)\b/i;
+const NO = /^(no|nope|cancel|don't|do not|stop|negative|never ?mind)\b/i;
+
+function handleUtterance(text) {
+  if (!text) return;
+  const wake = text.match(/\b(hey |ok |okay )?jarvis\b[,.!?]?\s*/i);
+  const awake = Date.now() < state.followUpUntil;
+  if (!wake && !awake) return; // background conversation — ignore
+  let cmd = wake ? text.slice(wake.index + wake[0].length).trim() : text;
+  if (/^(stop|quiet|shut up|enough)\b/i.test(cmd)) return stopSpeaking();
+  if (state.pending.size && YES.test(cmd)) return confirmLatest(true);
+  if (state.pending.size && NO.test(cmd)) return confirmLatest(false);
+  if (!cmd) { state.followUpUntil = Date.now() + 8000; $("heard").textContent = "Yes, sir?"; say("Sir?"); return; }
+  ask(cmd);
+}
+
+/* ------------------------------ mic meter (drives the core) ------------------------------ */
+async function startMeter() {
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } });
+    const ctx = new AudioContext();
+    const an = ctx.createAnalyser();
+    an.fftSize = 256;
+    ctx.createMediaStreamSource(stream).connect(an);
+    const buf = new Uint8Array(an.frequencyBinCount);
+    const tick = () => {
+      an.getByteTimeDomainData(buf);
+      let s = 0;
+      for (const v of buf) s += ((v - 128) / 128) ** 2;
+      state.level = Math.min(1, Math.sqrt(s / buf.length) * 4);
+      requestAnimationFrame(tick);
+    };
+    tick();
+  } catch { /* no mic meter; recognition may still work */ }
+}
+
+/* ------------------------------ conversation ------------------------------ */
+async function ask(text, { silentHeard = false } = {}) {
+  if (state.busy) { addActivity("alert", "Still working on the last request…"); return; }
+  state.busy = true;
+  stopSpeakingQuiet();
+  $("heard").textContent = silentHeard ? "" : `“${text}”`;
+  $("said").textContent = "";
+  setMode("thinking");
+  state.history.push({ role: "user", content: text });
+  const speaker = makeSentenceSpeaker();
+  let reply = "";
+  const tools = new Map();
+  try {
+    const res = await api("/api/chat", { method: "POST", body: JSON.stringify({ messages: state.history.slice(-24) }) });
+    if (!res.ok || !res.body) throw new Error((await res.json().catch(() => ({}))).error || `HTTP ${res.status}`);
+    const reader = res.body.getReader();
+    const dec = new TextDecoder();
+    let buf = "";
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, { stream: true });
+      let nl;
+      while ((nl = buf.indexOf("\n")) >= 0) {
+        const line = buf.slice(0, nl); buf = buf.slice(nl + 1);
+        if (!line.trim()) continue;
+        const ev = JSON.parse(line);
+        if (ev.type === "text") { reply += ev.delta; $("said").textContent = reply; speaker.push(ev.delta); }
+        else if (ev.type === "tool_start") tools.set(ev.id, addActivity("run", toolLabel(ev.name, ev.input)));
+        else if (ev.type === "tool_done") finishActivity(tools.get(ev.id), ev.ok, ev.error);
+        else if (ev.type === "panel") showPanel(ev.panel);
+        else if (ev.type === "pending") showConfirm(ev.pending);
+        else if (ev.type === "error") throw new Error(ev.error);
+      }
+    }
+    speaker.flush();
+    state.history.push({ role: "assistant", content: reply.trim() || "(done)" });
+  } catch (e) {
+    const msg = `I hit a problem: ${e.message}`;
+    $("said").textContent = msg;
+    speakChunk(msg);
+    state.history.pop();
+    addActivity("err", e.message);
+  } finally {
+    state.busy = false;
+    sessionStorage.setItem("jarvis_history", JSON.stringify(state.history.slice(-30)));
+    if (speakQueue === 0) afterSpeaking();
+  }
+}
+function stopSpeakingQuiet() { speechSynthesis.cancel(); speakQueue = 0; }
+
+$("cmd").addEventListener("submit", (e) => {
+  e.preventDefault();
+  const v = $("cmd-input").value.trim();
+  if (!v) return;
+  $("cmd-input").value = "";
+  if (state.pending.size && YES.test(v)) return confirmLatest(true);
+  if (state.pending.size && NO.test(v)) return confirmLatest(false);
+  ask(v);
+});
+$("core-wrap").addEventListener("click", () => {
+  if (state.mode === "speaking") return stopSpeaking();
+  state.followUpUntil = Date.now() + 10000;
+  $("heard").textContent = "Listening…";
+  setMode("listening");
+});
+
+const TOOL_NAMES = {
+  briefing: "Running full status sweep", query_crm: "Querying CRM", query_calling: "Querying AI calling DB", find_leads: "Searching bookings",
+  lead_details: "Pulling lead file", update_lead: "Updating booking", dispatch_check: "Scanning dispatch map", schedule: "Loading schedule",
+  suggest_times: "Computing best slots", phone_report: "Reading phone system", training_report: "Reviewing call team", call_samples: "Studying call recordings",
+  inbox: "Checking inbox", money: "Tallying balances", calling_status: "Checking AI calling runs", calling_bookings: "Collecting AI bookings",
+  calling_lists: "Listing lead lists", run_control: "Preparing run control", start_calling_run: "Preparing new run", create_crm_booking: "Drafting booking",
+  open_loops: "Reviewing open loops", save_loop: "Saving to memory",
+};
+function toolLabel(name, input) {
+  const base = TOOL_NAMES[name] || name;
+  if (name === "find_leads" && input?.text) return `${base}: ${input.text}`;
+  if (name === "schedule" && input?.date) return `${base} ${input.date}`;
+  return base;
+}
+
+/* ------------------------------ confirmations ------------------------------ */
+function showConfirm(p) {
+  const id = Math.random().toString(36).slice(2);
+  const el = document.createElement("div");
+  el.className = "glass confirm";
+  el.innerHTML = `<h4>AUTHORIZATION REQUIRED</h4><p>${esc(p.summary)}</p><div class="row"><button class="btn">Cancel</button><button class="btn amber solid">Confirm</button></div>`;
+  const [no, yes] = el.querySelectorAll("button");
+  no.onclick = () => resolveConfirm(id, false);
+  yes.onclick = () => resolveConfirm(id, true);
+  $("confirms").appendChild(el);
+  state.pending.set(id, { ...p, el });
+}
+function confirmLatest(ok) {
+  const ids = [...state.pending.keys()];
+  if (ids.length) resolveConfirm(ids[ids.length - 1], ok);
+}
+async function resolveConfirm(id, ok) {
+  const p = state.pending.get(id);
+  if (!p) return;
+  state.pending.delete(id);
+  p.el.remove();
+  if (!ok) {
+    state.history.push({ role: "assistant", content: `(Ron cancelled: ${p.summary})` });
+    say("Understood. Cancelled.");
+    return;
+  }
+  const a = addActivity("run", `Executing: ${p.summary}`);
+  try {
+    const r = await api("/api/confirm", { method: "POST", body: JSON.stringify({ token: p.token }) }).then((x) => x.json());
+    if (!r.ok) throw new Error(r.error);
+    finishActivity(a, true);
+    state.history.push({ role: "assistant", content: `(Confirmed and done: ${p.summary}. Result: ${JSON.stringify(r.result)})` });
+    say("Done, sir.");
+    pulse();
+  } catch (e) {
+    finishActivity(a, false, e.message);
+    state.history.push({ role: "assistant", content: `(Tried but failed: ${p.summary} — ${e.message})` });
+    say(`That didn't go through. ${e.message}`);
+  }
+}
+
+/* ------------------------------ panels ------------------------------ */
+const panels = [];
+function showPanel(p) {
+  if (!p) return;
+  if ((p.type === "table" && !p.rows?.length) || (p.type === "list" && !p.items?.length) || (p.type === "map" && !p.points?.length)) {
+    if (p.type !== "map") p = { type: "text", title: p.title, body: "Nothing to show." };
+    else return;
+  }
+  const el = document.createElement("div");
+  el.className = "glass panel" + (p.type === "map" || (p.type === "table" && (p.columns?.length || 0) > 5) ? " wide" : "");
+  el.innerHTML = `<h3>${esc(p.title)}</h3><button class="x" title="Close">×</button>`;
+  el.querySelector(".x").onclick = () => { el.remove(); if (!$("stage").children.length) document.body.classList.remove("has-stage"); };
+  const body = document.createElement("div");
+  el.appendChild(body);
+  if (p.type === "stats") {
+    body.className = "tiles";
+    body.innerHTML = p.items.map((i) => `<div class="tile ${i.tone || ""}"><div class="v">${esc(i.value)}</div><div class="l">${esc(i.label)}</div></div>`).join("");
+  } else if (p.type === "table") {
+    body.innerHTML = `<table><thead><tr>${p.columns.map((c) => `<th>${esc(c)}</th>`).join("")}</tr></thead><tbody>${p.rows
+      .map((r) => `<tr>${r.map((c) => `<td>${esc(c ?? "—")}</td>`).join("")}</tr>`).join("")}</tbody></table>`;
+  } else if (p.type === "list") {
+    body.innerHTML = p.items.map((i) => `<div class="li ${i.tone || ""}"><div class="t">${esc(i.title)}</div>${i.sub ? `<div class="s">${esc(i.sub)}</div>` : ""}</div>`).join("");
+  } else if (p.type === "text") {
+    body.innerHTML = `<pre>${esc(p.body)}</pre>`;
+  } else if (p.type === "map") {
+    body.className = "map";
+  }
+  const stage = $("stage");
+  stage.prepend(el);
+  document.body.classList.add("has-stage");
+  panels.unshift(el);
+  while (stage.children.length > 6) stage.lastElementChild.remove();
+  if (p.type === "map") requestAnimationFrame(() => drawMap(body, p));
+}
+
+function drawMap(el, p) {
+  if (!window.L) { el.textContent = "Map library failed to load."; return; }
+  const map = L.map(el, { zoomControl: true, attributionControl: true });
+  L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
+    attribution: "© OpenStreetMap contributors", maxZoom: 19,
+  }).addTo(map);
+  const colors = { target: "#ffb547", anchor: "#3ef2ff", job: "#3ef2ff", lead: "#ffffff" };
+  const pts = [];
+  for (const pt of p.points) {
+    const m = L.circleMarker([pt.lat, pt.lng], {
+      radius: pt.kind === "target" ? 9 : 6, color: colors[pt.kind] || "#3ef2ff", weight: 2,
+      fillColor: colors[pt.kind] || "#3ef2ff", fillOpacity: pt.kind === "target" ? 0.55 : 0.3,
+    }).addTo(map);
+    m.bindTooltip(esc(pt.label));
+    pts.push([pt.lat, pt.lng]);
+  }
+  for (const [a, b, c, d] of p.lines || []) L.polyline([[a, b], [c, d]], { color: "#3ef2ff", weight: 2, dashArray: "6 6", opacity: 0.8 }).addTo(map);
+  if (pts.length === 1) map.setView(pts[0], 12);
+  else if (pts.length) map.fitBounds(pts, { padding: [30, 30], maxZoom: 12 });
+  setTimeout(() => map.invalidateSize(), 300);
+}
+
+/* ------------------------------ activity log ------------------------------ */
+function addActivity(kind, text) {
+  const el = document.createElement("div");
+  el.className = `act ${kind === "err" ? "err" : kind === "alert" ? "alert" : ""}`;
+  const icon = kind === "run" ? "◌" : kind === "err" ? "✕" : kind === "alert" ? "!" : "•";
+  el.innerHTML = `<span class="ic ${kind === "run" ? "spin" : ""}">${icon}</span><span class="tx">${esc(text)}<br><span class="tm">${fmtTime()}</span></span>`;
+  $("activity").prepend(el);
+  while ($("activity").children.length > 80) $("activity").lastElementChild.remove();
+  return el;
+}
+function finishActivity(el, ok, error) {
+  if (!el) return;
+  const ic = el.querySelector(".ic");
+  ic.classList.remove("spin");
+  ic.textContent = ok ? "✓" : "✕";
+  if (!ok) { el.classList.add("err"); if (error) el.querySelector(".tx").insertAdjacentHTML("beforeend", `<br>${esc(error)}`); }
+}
+
+/* ------------------------------ live pulse + alerts ------------------------------ */
+async function pulse() {
+  let d;
+  try { d = await api("/api/pulse").then((r) => r.json()); } catch { return; }
+  if (d.error) { addActivity("err", `Pulse: ${d.error}`); return; }
+  const c = d.crm || {}, p = d.portal || {};
+  const tile = (v, l, tone, q) => `<div class="tile ${tone || ""}" data-q="${esc(q || "")}"><div class="v">${esc(v)}</div><div class="l">${esc(l)}</div></div>`;
+  $("ops").innerHTML = [
+    tile(c.appts_today, "Appts today", "", "Show me today's schedule on the map"),
+    tile(c.booked_today, "Booked today", "ok", "What got booked today and by who?"),
+    tile(c.undispatched, "Undispatched", c.undispatched > 0 ? "warn" : "", "Check the dispatch map for undispatched appointments"),
+    tile(c.missed, "Missed calls", c.missed > 0 ? "bad" : "ok", "Which missed calls haven't been returned?"),
+    tile(c.inbox, "Inbox replies", c.inbox > 0 ? "warn" : "", "Show me the inbox leads that need a reply"),
+    tile(c.followups, "Follow-ups due", c.followups > 0 ? "warn" : "", "Which follow-ups are due?"),
+  ].join("");
+  $("ai").innerHTML = [
+    tile(Number(p.calls_today || 0).toLocaleString(), "AI calls today", "", "How are the AI calling runs doing?"),
+    tile(p.ai_booked_today, "AI booked today", "ok", "Show me what the AI agents booked today and whether it's in the CRM"),
+  ].join("");
+  $("runs").innerHTML = (p.runs || []).map((r) => {
+    const pct = r.total_calls ? Math.round((r.done / r.total_calls) * 100) : 0;
+    return `<div class="run"><div>${esc(r.name)} <span class="meta">· ${esc(r.org)} · ${esc(r.status)}</span></div><div class="bar"><i style="width:${pct}%"></i></div><div class="meta">${r.done}/${r.total_calls} · ${pct}%</div></div>`;
+  }).join("") || `<div class="muted" style="margin-top:8px">No active runs</div>`;
+  $("loops").innerHTML = (d.loops || []).map((l) =>
+    `<div class="li ${l.priority === 1 ? "bad" : l.priority === 2 ? "warn" : ""}"><div class="t">${esc(l.title)}</div><div class="s">${esc([l.project, l.due_date && "due " + l.due_date].filter(Boolean).join(" · "))}</div></div>`).join("")
+    || `<div class="muted">Nothing open yet — the chat scanner fills this.</div>`;
+  document.querySelectorAll(".tile[data-q]").forEach((t) => (t.onclick = () => t.dataset.q && ask(t.dataset.q)));
+
+  // New events → announce (skip on first load so it doesn't read out history)
+  const events = [
+    ...(c.new_web || []).map((x) => ({ id: "w" + x.id, text: `New web lead: ${x.name}${x.service ? ` for ${x.service}` : ""}${x.biz ? ` on ${x.biz}` : ""}.` })),
+    ...(c.new_bookings || []).map((x) => ({ id: "b" + x.id, text: `${x.sdr || "The team"} booked ${x.name}${x.project ? ` for ${x.project}` : ""}.` })),
+    ...(c.new_missed || []).map((x) => ({ id: "m" + x.id + x.last_missed_at, text: `Missed call from ${x.name}. Nobody has called back yet.` })),
+    ...(p.new_ai_bookings || []).map((x) => ({ id: "a" + x.id, text: `The AI agent booked ${x.name} for ${x.org}.` })),
+  ];
+  if (!state.seen) { state.seen = new Set(events.map((e) => e.id)); return; }
+  const fresh = events.filter((e) => !state.seen.has(e.id));
+  fresh.forEach((e) => { state.seen.add(e.id); addActivity("alert", e.text); });
+  if (fresh.length && !state.busy && state.mode !== "speaking") {
+    const line = fresh.length === 1 ? `Sir, ${fresh[0].text}` : `Sir, ${fresh.length} new updates. ${fresh.slice(0, 2).map((e) => e.text).join(" ")}`;
+    $("said").textContent = line;
+    speakChunk(line);
+  }
+}
+
+/* ------------------------------ the core (arc reactor) ------------------------------ */
+function setMode(m) {
+  state.mode = m;
+  $("core-label").textContent = { standby: "STANDBY", listening: "LISTENING", thinking: "PROCESSING", speaking: "SPEAKING" }[m] || m;
+}
+const cv = $("core"), cx = cv.getContext("2d");
+let t0 = performance.now(), amp = 0;
+function draw(now) {
+  const t = (now - t0) / 1000;
+  const W = cv.width, H = cv.height, C = W / 2;
+  cx.clearRect(0, 0, W, H);
+  const target = state.mode === "speaking" ? 0.45 + 0.35 * Math.abs(Math.sin(t * 9) * Math.sin(t * 3.3)) : state.mode === "thinking" ? 0.3 : state.mode === "listening" ? 0.15 + state.level : 0.08 + state.level * 0.5;
+  amp += (target - amp) * 0.15;
+  const cyan = (a) => `rgba(62,242,255,${a})`;
+  const amber = (a) => `rgba(255,181,71,${a})`;
+  const col = state.mode === "thinking" ? amber : cyan;
+
+  // glow
+  const g = cx.createRadialGradient(C, C, 10, C, C, 200);
+  g.addColorStop(0, col(0.35 + amp * 0.4)); g.addColorStop(0.4, col(0.08)); g.addColorStop(1, "rgba(0,0,0,0)");
+  cx.fillStyle = g; cx.beginPath(); cx.arc(C, C, 200, 0, Math.PI * 2); cx.fill();
+
+  const ring = (r, w, a, start, len, speed, dash) => {
+    cx.save(); cx.translate(C, C); cx.rotate(t * speed);
+    cx.strokeStyle = col(a); cx.lineWidth = w; cx.setLineDash(dash || []);
+    cx.beginPath(); cx.arc(0, 0, r, start, start + len); cx.stroke(); cx.restore();
+  };
+  ring(230, 1, 0.25, 0, Math.PI * 2, 0.02, [2, 6]);
+  ring(210, 3, 0.7, 0, Math.PI * 1.2, 0.25);
+  ring(210, 3, 0.4, Math.PI * 1.35, Math.PI * 0.4, 0.25);
+  ring(190, 1.5, 0.5, 0, Math.PI * 2, -0.12, [14, 10]);
+  ring(165, 8, 0.18 + amp * 0.3, 0, Math.PI * 2, 0, []);
+  ring(150, 2, 0.8, 0, Math.PI * 0.6, state.mode === "thinking" ? 2.4 : 0.6);
+  ring(150, 2, 0.8, Math.PI, Math.PI * 0.6, state.mode === "thinking" ? 2.4 : 0.6);
+  ring(120, 1, 0.5, 0, Math.PI * 2, -0.4, [4, 4]);
+
+  // tick marks
+  cx.save(); cx.translate(C, C); cx.rotate(-t * 0.05);
+  for (let i = 0; i < 72; i++) {
+    const a = (i / 72) * Math.PI * 2, long = i % 6 === 0;
+    cx.strokeStyle = col(long ? 0.7 : 0.25); cx.lineWidth = long ? 2 : 1;
+    cx.beginPath(); cx.moveTo(Math.cos(a) * 240, Math.sin(a) * 240); cx.lineTo(Math.cos(a) * (long ? 252 : 246), Math.sin(a) * (long ? 252 : 246)); cx.stroke();
+  }
+  cx.restore();
+
+  // voice waveform ring
+  cx.save(); cx.translate(C, C); cx.beginPath();
+  for (let i = 0; i <= 120; i++) {
+    const a = (i / 120) * Math.PI * 2;
+    const r = 100 + Math.sin(a * 6 + t * 4) * 6 * amp + Math.sin(a * 13 - t * 7) * 10 * amp;
+    i ? cx.lineTo(Math.cos(a) * r, Math.sin(a) * r) : cx.moveTo(Math.cos(a) * r, Math.sin(a) * r);
+  }
+  cx.closePath(); cx.strokeStyle = col(0.9); cx.lineWidth = 2; cx.shadowColor = col(1); cx.shadowBlur = 18; cx.stroke(); cx.restore();
+
+  // core
+  const cg = cx.createRadialGradient(C, C, 0, C, C, 60 + amp * 20);
+  cg.addColorStop(0, "rgba(255,255,255,0.95)"); cg.addColorStop(0.3, col(0.85)); cg.addColorStop(1, col(0));
+  cx.fillStyle = cg; cx.beginPath(); cx.arc(C, C, 60 + amp * 20, 0, Math.PI * 2); cx.fill();
+  requestAnimationFrame(draw);
+}
+requestAnimationFrame(draw);
+
+/* ------------------------------ chrome ------------------------------ */
+setInterval(() => {
+  $("clock").textContent = new Date().toLocaleString("en-US", { weekday: "short", month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", second: "2-digit" }).toUpperCase();
+}, 1000);
+function toggleMute() {
+  state.muted = !state.muted;
+  $("mute-btn").textContent = state.muted ? "UNMUTE" : "MUTE";
+  if (state.muted) { try { rec?.abort(); } catch {} } else resumeRecognition();
+  updateMicPill();
+}
+function toggleVoice() {
+  state.voiceOn = !state.voiceOn;
+  localStorage.setItem("jarvis_voice", state.voiceOn ? "on" : "off");
+  $("voice-btn").textContent = state.voiceOn ? "VOICE ON" : "VOICE OFF";
+  $("voice-btn").classList.toggle("warn", !state.voiceOn);
+  if (!state.voiceOn) stopSpeaking();
+}
+$("mute-btn").onclick = toggleMute;
+$("tg-btn").onclick = async () => {
+  const a = addActivity("run", "Connecting Telegram");
+  try {
+    const r = await api("/api/telegram-setup", { method: "POST" }).then((x) => x.json());
+    if (r.error) throw new Error(r.error);
+    finishActivity(a, true);
+    showPanel({ type: "text", title: "Telegram", body: `${r.paired ? "Already paired — opening the link re-pairs this phone.\n\n" : ""}Open this on your phone and press Start (link works for 30 minutes):\n${r.link}` });
+    window.open(r.link, "_blank");
+  } catch (e) { finishActivity(a, false, e.message); }
+};
+$("voice-btn").onclick = toggleVoice;
+$("voice-btn").textContent = state.voiceOn ? "VOICE ON" : "VOICE OFF";
+document.addEventListener("keydown", (e) => {
+  if (e.target.tagName === "INPUT") return;
+  if (e.key === "m" || e.key === "M") toggleMute();
+  else if (e.key === "v" || e.key === "V") toggleVoice();
+  else if (e.key === "Escape") stopSpeaking();
+  else if (e.key === " ") { e.preventDefault(); state.followUpUntil = Date.now() + 10000; $("heard").textContent = "Listening…"; setMode("listening"); }
+});
+
+init().catch((e) => { document.body.insertAdjacentHTML("beforeend", `<p class="err" style="position:fixed;top:60px;left:20px">${esc(e.message)}</p>`); });
