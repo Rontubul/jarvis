@@ -8,6 +8,7 @@ export function GET(): Response {
       crmUrl: CRM_URL,
       crmAnonKey: process.env.CRM_ANON_KEY || "sb_publishable_si5d6-yoFKSV_SxoMVApfw_YZ9M8ed1",
       missing,
+      cloudVoice: !!process.env.OPENAI_API_KEY,
     }),
     { headers: { "content-type": "application/json", "cache-control": "no-store" } },
   );

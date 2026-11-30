@@ -27,6 +27,7 @@ const state = {
 async function init() {
   const cfg = await fetch("/api/config").then((r) => r.json());
   if (cfg.missing?.length) addActivity("alert", `Setup: add ${cfg.missing.join(", ")} in Vercel`);
+  state.cloudVoice = !!cfg.cloudVoice;
   state.sb = createClient(cfg.crmUrl, cfg.crmAnonKey, { auth: { persistSession: true, storageKey: "jarvis-auth" } });
   const { data } = await state.sb.auth.getSession();
   state.sb.auth.onAuthStateChange((_e, session) => { state.token = session?.access_token ?? null; });
@@ -75,36 +76,108 @@ $("boot-btn").addEventListener("click", async () => {
 });
 
 /* ------------------------------ voice out ------------------------------ */
+// Two engines: a natural cloud voice (when OPENAI_API_KEY is set on the server) and the browser's own voices.
+// In Microsoft Edge the browser voices include free "Natural" neural voices, far less robotic than Chrome's.
 let voice = null;
 function pickVoice() {
   const vs = speechSynthesis.getVoices();
-  const prefs = [/Google UK English Male/i, /Ryan.*Natural/i, /Thomas.*Natural/i, /^Daniel/i, /Arthur/i, /en-GB.*Male/i, /Microsoft George/i];
-  for (const p of prefs) { const v = vs.find((x) => p.test(x.name)); if (v) return v; }
-  return vs.find((v) => v.lang === "en-GB") || vs.find((v) => v.lang?.startsWith("en")) || null;
+  const prefs = [
+    /Microsoft (Ryan|Thomas|Oliver|Alfie|Elliot).*Natural.*United Kingdom/i, /Microsoft (Ryan|Thomas).*Natural/i,
+    /Microsoft (Andrew|Brian|Guy|Christopher|Eric).*Natural/i, /Natural.*en-GB/i, /Natural/i,
+    /^Daniel/i, /Google UK English Male/i, /Microsoft George/i, /en-GB/i,
+  ];
+  for (const p of prefs) { const v = vs.find((x) => p.test(`${x.name} ${x.lang}`)); if (v) return v; }
+  return vs.find((v) => v.lang?.startsWith("en")) || null;
 }
 speechSynthesis.onvoiceschanged = () => { voice = pickVoice(); };
 
-let speakQueue = 0;
+let speakQueue = 0, playing = false, currentAudio = null, audioCtx = null, voiceGen = 0;
+const playQ = [];
+
 function speakChunk(text) {
-  if (!state.voiceOn || !text.trim()) return;
-  const u = new SpeechSynthesisUtterance(text.replace(/[*_#`]/g, ""));
-  u.voice = voice || pickVoice();
-  u.rate = 1.04; u.pitch = 0.92;
+  text = String(text || "").replace(/[*_#`]/g, "").trim();
+  if (!state.voiceOn || !text) return;
   speakQueue++;
   setMode("speaking");
   pauseRecognition();
-  u.onend = u.onerror = () => {
-    speakQueue = Math.max(0, speakQueue - 1);
-    if (speakQueue === 0 && !state.busy) afterSpeaking();
-  };
-  speechSynthesis.speak(u);
+  if (state.cloudVoice) {
+    // fetch right away (in parallel with earlier sentences), play in order
+    const blob = api("/api/tts", { method: "POST", body: JSON.stringify({ text }) })
+      .then((r) => (r.ok ? r.blob() : Promise.reject(new Error("voice"))));
+    blob.catch(() => {});
+    playQ.push({ text, blob });
+    if (!playing) playNext();
+  } else {
+    const g = voiceGen;
+    browserSpeak(text).then(() => { if (g === voiceGen) speechDone(); });
+  }
+}
+
+async function playNext() {
+  const item = playQ.shift();
+  if (!item) { playing = false; return; }
+  playing = true;
+  const g = voiceGen;
+  try {
+    const b = await item.blob;
+    const url = URL.createObjectURL(b);
+    const a = new Audio(url);
+    currentAudio = a;
+    hookVoiceMeter(a);
+    await a.play();
+    await new Promise((res) => { a.onended = a.onerror = a.onpause = res; });
+    URL.revokeObjectURL(url);
+  } catch {
+    if (state.voiceOn && speakQueue > 0) await browserSpeak(item.text); // cloud voice failed: fall back
+  }
+  if (g !== voiceGen) return; // interrupted: a newer reply owns the queue now
+  currentAudio = null;
+  speechDone();
+  playNext();
+}
+
+function browserSpeak(text) {
+  return new Promise((res) => {
+    const u = new SpeechSynthesisUtterance(text);
+    u.voice = voice || pickVoice();
+    const natural = /Natural|Neural/i.test(u.voice?.name || "");
+    u.rate = natural ? 1.0 : 0.96;
+    u.pitch = natural ? 1.0 : 0.95;
+    u.onend = u.onerror = () => res();
+    speechSynthesis.speak(u);
+  });
+}
+
+function hookVoiceMeter(a) {
+  try {
+    audioCtx = audioCtx || new AudioContext();
+    const src = audioCtx.createMediaElementSource(a);
+    const an = audioCtx.createAnalyser();
+    an.fftSize = 256;
+    src.connect(an); an.connect(audioCtx.destination);
+    state.voiceAn = an;
+  } catch { state.voiceAn = null; }
+}
+
+function speechDone() {
+  speakQueue = Math.max(0, speakQueue - 1);
+  if (speakQueue === 0 && !state.busy) afterSpeaking();
 }
 function afterSpeaking() {
-  state.followUpUntil = Date.now() + 9000; // answer without saying "Jarvis" for a few seconds
+  state.followUpUntil = Date.now() + 20000; // keep the conversation going without saying "Jarvis"
+  state.voiceAn = null;
   setMode("standby");
   resumeRecognition();
 }
-function stopSpeaking() { speechSynthesis.cancel(); speakQueue = 0; if (!state.busy) afterSpeaking(); }
+function haltVoice() {
+  voiceGen++;
+  playing = false;
+  playQ.length = 0;
+  speakQueue = 0;
+  if (currentAudio) { try { currentAudio.pause(); } catch {} }
+  speechSynthesis.cancel();
+}
+function stopSpeaking() { haltVoice(); if (!state.busy) afterSpeaking(); }
 function say(text) { $("said").textContent = text; speakChunk(text); if (!state.voiceOn) afterSpeaking(); }
 
 // Speak streamed text sentence by sentence so Jarvis starts talking right away.
@@ -197,6 +270,8 @@ async function ask(text, { silentHeard = false } = {}) {
   if (state.busy) { addActivity("alert", "Still working on the last request…"); return; }
   state.busy = true;
   stopSpeakingQuiet();
+  archiveTurn();
+  clearStage();
   $("heard").textContent = silentHeard ? "" : `“${text}”`;
   $("said").textContent = "";
   setMode("thinking");
@@ -241,7 +316,18 @@ async function ask(text, { silentHeard = false } = {}) {
     if (speakQueue === 0) afterSpeaking();
   }
 }
-function stopSpeakingQuiet() { speechSynthesis.cancel(); speakQueue = 0; }
+function archiveTurn() {
+  const heard = $("heard").textContent.trim(), said = $("said").textContent.trim();
+  const h = $("history");
+  if (heard) h.insertAdjacentHTML("beforeend", `<div class="turn me"><span class="who">YOU</span>${esc(heard.replace(/^“|”$/g, ""))}</div>`);
+  if (said) h.insertAdjacentHTML("beforeend", `<div class="turn"><span class="who">JARVIS</span>${esc(said)}</div>`);
+  while (h.children.length > 4) h.firstElementChild.remove();
+}
+function clearStage() {
+  $("stage").innerHTML = "";
+  document.body.classList.remove("has-stage");
+}
+function stopSpeakingQuiet() { haltVoice(); }
 
 $("cmd").addEventListener("submit", (e) => {
   e.preventDefault();
@@ -319,18 +405,16 @@ async function resolveConfirm(id, ok) {
 const panels = [];
 function showPanel(p) {
   if (!p) return;
-  if ((p.type === "table" && !p.rows?.length) || (p.type === "list" && !p.items?.length) || (p.type === "map" && !p.points?.length)) {
-    if (p.type !== "map") p = { type: "text", title: p.title, body: "Nothing to show." };
-    else return;
-  }
+  if ((p.type === "table" && !p.rows?.length) || (p.type === "list" && !p.items?.length) || (p.type === "map" && !p.points?.length)) return;
   const el = document.createElement("div");
-  el.className = "glass panel" + (p.type === "map" || (p.type === "table" && (p.columns?.length || 0) > 5) ? " wide" : "");
+  el.className = "glass panel" + (p.type === "map" || p.type === "table" ? " wide" : "");
   el.innerHTML = `<h3>${esc(p.title)}</h3><button class="x" title="Close">×</button>`;
   el.querySelector(".x").onclick = () => { el.remove(); if (!$("stage").children.length) document.body.classList.remove("has-stage"); };
   const body = document.createElement("div");
+  body.className = "body";
   el.appendChild(body);
   if (p.type === "stats") {
-    body.className = "tiles";
+    body.className = "body tiles";
     body.innerHTML = p.items.map((i) => `<div class="tile ${i.tone || ""}"><div class="v">${esc(i.value)}</div><div class="l">${esc(i.label)}</div></div>`).join("");
   } else if (p.type === "table") {
     body.innerHTML = `<table><thead><tr>${p.columns.map((c) => `<th>${esc(c)}</th>`).join("")}</tr></thead><tbody>${p.rows
@@ -340,13 +424,16 @@ function showPanel(p) {
   } else if (p.type === "text") {
     body.innerHTML = `<pre>${esc(p.body)}</pre>`;
   } else if (p.type === "map") {
-    body.className = "map";
+    body.className = "body map";
   }
   const stage = $("stage");
   stage.prepend(el);
   document.body.classList.add("has-stage");
   panels.unshift(el);
   while (stage.children.length > 6) stage.lastElementChild.remove();
+  // maps first, then tables, then the small cards
+  const rank = (n) => (n.querySelector(".map") ? 0 : n.querySelector("table") ? 1 : 2);
+  [...stage.children].sort((a, b) => rank(a) - rank(b)).forEach((n) => stage.appendChild(n));
   if (p.type === "map") requestAnimationFrame(() => drawMap(body, p));
 }
 
@@ -446,7 +533,14 @@ function draw(now) {
   const t = (now - t0) / 1000;
   const W = cv.width, H = cv.height, C = W / 2;
   cx.clearRect(0, 0, W, H);
-  const target = state.mode === "speaking" ? 0.45 + 0.35 * Math.abs(Math.sin(t * 9) * Math.sin(t * 3.3)) : state.mode === "thinking" ? 0.3 : state.mode === "listening" ? 0.15 + state.level : 0.08 + state.level * 0.5;
+  let vl = null;
+  if (state.mode === "speaking" && state.voiceAn) {
+    const b = new Uint8Array(state.voiceAn.frequencyBinCount);
+    state.voiceAn.getByteTimeDomainData(b);
+    let s2 = 0; for (const v of b) s2 += ((v - 128) / 128) ** 2;
+    vl = Math.min(1, Math.sqrt(s2 / b.length) * 5);
+  }
+  const target = state.mode === "speaking" ? (vl !== null ? 0.25 + vl * 0.75 : 0.45 + 0.35 * Math.abs(Math.sin(t * 9) * Math.sin(t * 3.3))) : state.mode === "thinking" ? 0.3 : state.mode === "listening" ? 0.15 + state.level : 0.08 + state.level * 0.5;
   amp += (target - amp) * 0.15;
   const cyan = (a) => `rgba(62,242,255,${a})`;
   const amber = (a) => `rgba(255,181,71,${a})`;
@@ -498,6 +592,9 @@ function draw(now) {
 requestAnimationFrame(draw);
 
 /* ------------------------------ chrome ------------------------------ */
+setInterval(() => {
+  $("listen-hint").classList.toggle("on", Date.now() < state.followUpUntil && state.mode === "standby" && !state.muted && !!rec);
+}, 300);
 setInterval(() => {
   $("clock").textContent = new Date().toLocaleString("en-US", { weekday: "short", month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", second: "2-digit" }).toUpperCase();
 }, 1000);
