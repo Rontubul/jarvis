@@ -84,7 +84,7 @@ export async function runResearch(id: string): Promise<void> {
         model: process.env.JARVIS_RESEARCH_MODEL || process.env.JARVIS_MODEL || "claude-sonnet-5-5",
         max_tokens: 4000,
         system: [{ type: "text", text: ANALYST_PROMPT, cache_control: { type: "ephemeral" } }],
-        tools: wrapUp ? [SAVE_INSIGHT] : tools,
+        tools,
         messages,
       });
       messages.push({ role: "assistant", content: msg.content });
