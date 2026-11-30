@@ -75,13 +75,16 @@ $("boot-btn").addEventListener("click", async () => {
   startRecognition();
   pulse();
   setInterval(pulse, 45_000);
-  const today = new Date().toDateString();
-  if (localStorage.getItem("jarvis_briefed") !== today) {
-    localStorage.setItem("jarvis_briefed", today);
-    ask("Good to see you. Give me the briefing — what needs my attention right now?", { silentHeard: true });
+  const lastSeen = Number(localStorage.getItem("jarvis_last_seen") || 0);
+  const away = Date.now() - lastSeen;
+  if (!lastSeen || away > 20 * 60_000) {
+    const since = lastSeen ? new Date(lastSeen).toISOString() : new Date(Date.now() - 24 * 3600_000).toISOString();
+    ask(`I just got back${lastSeen ? ` (last here ${new Date(lastSeen).toLocaleString()})` : ""}. Give me the update: what changed and what you found since ${since} — urgent things first.`, { silentHeard: true });
   } else {
-    say("Online and listening, sir.");
+    say("Back online, sir.");
   }
+  setInterval(() => localStorage.setItem("jarvis_last_seen", String(Date.now())), 60_000);
+  localStorage.setItem("jarvis_last_seen", String(Date.now()));
 });
 
 /* ------------------------------ voice out ------------------------------ */
@@ -483,6 +486,7 @@ const TOOL_NAMES = {
   inbox: "Checking inbox", money: "Tallying balances", calling_status: "Checking AI calling runs", calling_bookings: "Collecting AI bookings",
   calling_lists: "Listing lead lists", run_control: "Preparing run control", start_calling_run: "Preparing new run", create_crm_booking: "Drafting booking",
   open_loops: "Reviewing open loops", save_loop: "Saving to memory",
+  insights: "Reviewing findings", update_insight: "Updating finding", start_research: "Starting background research",
 };
 function toolLabel(name, input) {
   const base = TOOL_NAMES[name] || name;
@@ -614,6 +618,7 @@ async function pulse() {
   try { d = await api("/api/pulse").then((r) => r.json()); } catch { return; }
   if (d.error) { addActivity("err", `Pulse: ${d.error}`); return; }
   const c = d.crm || {}, p = d.portal || {};
+  const events = [];
   const tile = (v, l, tone, q) => `<div class="tile ${tone || ""}" data-q="${esc(q || "")}"><div class="v">${esc(v)}</div><div class="l">${esc(l)}</div></div>`;
   $("ops").innerHTML = [
     tile(c.appts_today, "Appts today", "", "Show me today's schedule on the map"),
@@ -634,15 +639,30 @@ async function pulse() {
   $("loops").innerHTML = (d.loops || []).map((l) =>
     `<div class="li ${l.priority === 1 ? "bad" : l.priority === 2 ? "warn" : ""}"><div class="t">${esc(l.title)}</div><div class="s">${esc([l.project, l.due_date && "due " + l.due_date].filter(Boolean).join(" · "))}</div></div>`).join("")
     || `<div class="muted">Nothing open yet — the chat scanner fills this.</div>`;
-  document.querySelectorAll(".tile[data-q]").forEach((t) => (t.onclick = () => t.dataset.q && ask(t.dataset.q)));
+  $("insights").innerHTML = (d.insights || []).map((i) =>
+    `<div class="li ${i.priority === 1 ? "bad" : i.priority === 2 ? "warn" : ""}" data-q="${esc("Tell me about the finding: " + i.title)}"><div class="t">${esc(i.title)}</div><div class="s">${esc([i.category, i.impact_usd ? "~$" + Math.round(i.impact_usd).toLocaleString() + "/mo" : null].filter(Boolean).join(" · "))}</div></div>`).join("")
+    || `<div class="muted">Nothing yet — research runs every few hours, or say "look into…"</div>`;
+  const running = (d.research || []).find((r) => r.status === "running" || r.status === "queued");
+  $("research-state").textContent = running ? "researching" : "";
+  $("research-state").className = "research-state" + (running ? " on" : "");
+  $("research-state").title = running ? running.topic : "";
+  document.querySelectorAll(".tile[data-q], .li[data-q]").forEach((t) => (t.onclick = () => t.dataset.q && ask(t.dataset.q)));
+  for (const r of d.research || []) {
+    if (r.status === "done" && r.finished_at && !state.seenResearch?.has(r.id)) {
+      if (state.seenResearch) events.push({ id: "r" + r.id, text: `I finished looking into ${r.topic.split(/[:.]/)[0].toLowerCase()}. ${(r.summary || "").split(/(?<=[.!?])\s/)[0]}` });
+    }
+  }
+  state.seenResearch = state.seenResearch || new Set();
+  (d.research || []).forEach((r) => r.status === "done" && state.seenResearch.add(r.id));
+  for (const f of d.fresh_insights || []) if (f.priority === 1) events.push({ id: "i" + f.id, text: `Urgent finding: ${f.title}.` });
 
   // New events → announce (skip on first load so it doesn't read out history)
-  const events = [
+  events.push(...[
     ...(c.new_web || []).map((x) => ({ id: "w" + x.id, text: `New web lead: ${x.name}${x.service ? ` for ${x.service}` : ""}${x.biz ? ` on ${x.biz}` : ""}.` })),
     ...(c.new_bookings || []).map((x) => ({ id: "b" + x.id, text: `${x.sdr || "The team"} booked ${x.name}${x.project ? ` for ${x.project}` : ""}.` })),
     ...(c.new_missed || []).map((x) => ({ id: "m" + x.id + x.last_missed_at, text: `Missed call from ${x.name}. Nobody has called back yet.` })),
     ...(p.new_ai_bookings || []).map((x) => ({ id: "a" + x.id, text: `The AI agent booked ${x.name} for ${x.org}.` })),
-  ];
+  ]);
   if (!state.seen) { state.seen = new Set(events.map((e) => e.id)); return; }
   const fresh = events.filter((e) => !state.seen.has(e.id));
   fresh.forEach((e) => { state.seen.add(e.id); addActivity("alert", e.text); });

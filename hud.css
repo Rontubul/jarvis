@@ -153,3 +153,8 @@ body.has-stage .said { font-size: 17px; }
   .layout { grid-template-columns: 1fr; overflow-y: auto; }
   .col.left, .col.right { display: none; }
 }
+
+.research-state { float: right; letter-spacing: .1em; text-transform: none; font-family: "JetBrains Mono", monospace; font-size: 10px; color: var(--amber); }
+.research-state.on::before { content: "◌ "; display: inline-block; animation: spin 1s linear infinite; }
+.loops .li { cursor: pointer; }
+.right .block:not(.grow) { max-height: 30vh; overflow-y: auto; }

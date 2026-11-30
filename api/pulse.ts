@@ -39,7 +39,15 @@ export async function GET(req: Request): Promise<Response> {
       `),
       crm().from("jarvis_items").select("id, project, title, due_date, priority").eq("status", "open").order("priority").order("due_date", { nullsFirst: false }).limit(8),
     ]);
-    return json({ at: new Date().toISOString(), crm: crmRows[0], portal: portalRows[0], loops: loops.data ?? [] });
+    const db = crm();
+    const [{ data: insights }, { data: research }, { data: fresh }] = await Promise.all([
+      db.from("jarvis_insights").select("id, title, action, priority, category, impact_usd").eq("status", "open").order("priority").order("updated_at", { ascending: false }).limit(6),
+      db.from("jarvis_research").select("id, topic, status, summary, finished_at, requested_by").order("created_at", { ascending: false }).limit(3),
+      db.from("jarvis_insights").select("id, title, priority").eq("status", "open").is("announced_at", null).order("priority").limit(5),
+    ]);
+    // anything new since the HUD last looked gets announced once
+    if (fresh?.length) await db.from("jarvis_insights").update({ announced_at: new Date().toISOString() }).in("id", fresh.map((f) => f.id));
+    return json({ at: new Date().toISOString(), crm: crmRows[0], portal: portalRows[0], loops: loops.data ?? [], insights: insights ?? [], research: research ?? [], fresh_insights: fresh ?? [] });
   } catch (e: any) {
     return json({ error: String(e?.message || e) }, 500);
   }

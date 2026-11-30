@@ -1,5 +1,5 @@
 import { crm, portal, q, lit, isUuid, log } from "./db";
-import { signAction } from "./auth";
+import { signAction, internalToken, selfOrigin } from "./auth";
 
 /* ------------------------------------------------------------------ *
  * What the HUD can draw. Every tool may return one or more panels.
@@ -82,9 +82,11 @@ export const TOOLS: ToolDef[] = [
         .from("jarvis_items").select("id, project, title, due_date, priority, kind")
         .eq("status", "open").order("priority").order("due_date", { nullsFirst: false }).limit(12);
       const { data: digest } = await crm().from("jarvis_digest").select("summary, projects, scanned_through").eq("id", 1).maybeSingle();
+      const { data: found } = await crm().from("jarvis_insights").select("title, finding, action, priority, impact_usd, updated_at")
+        .eq("status", "open").order("priority").order("updated_at", { ascending: false }).limit(6);
       const tone = (n: number, warnAt = 1) => (Number(n) >= warnAt ? "warn" : "ok") as "warn" | "ok";
       return {
-        data: { crm: c, ai_calling: p, open_loops: loops.data, digest },
+        data: { crm: c, ai_calling: p, open_loops: loops.data, digest, findings: found },
         panels: [
           {
             type: "stats", title: "Operations",
@@ -108,6 +110,10 @@ export const TOOLS: ToolDef[] = [
               { label: "Booked today", value: Number(p.ai_booked_today) + Number(p.inbound_booked_today), tone: "ok" },
               { label: "Failed runs (3d)", value: p.runs_failed_recent as number, tone: Number(p.runs_failed_recent) ? "bad" : "ok" },
             ],
+          },
+          {
+            type: "list", title: "Findings from research",
+            items: (found ?? []).map((f) => ({ title: f.title, sub: f.action ?? f.finding, tone: f.priority === 1 ? "bad" : f.priority === 2 ? "warn" : "info" })),
           },
           {
             type: "list", title: "Open loops",
@@ -574,6 +580,61 @@ export const TOOLS: ToolDef[] = [
       const { data, error } = await crm().from("jarvis_items").insert({ ...row, source: "jarvis" }).select().single();
       if (error) throw new Error(error.message);
       return { data };
+    },
+  },
+
+  {
+    name: "insights",
+    description:
+      "Weak spots, risks, opportunities and ideas Jarvis found in background research, plus what research is running. Use for 'what did you find', 'any weak spots', 'ideas', 'updates since I was gone' (pass since).",
+    input_schema: { type: "object", properties: {
+      since: { type: "string", description: "ISO time — only findings created/updated after this" },
+      category: { type: "string" }, include_closed: { type: "boolean" } } },
+    run: async ({ since, category, include_closed }) => {
+      let qb = crm().from("jarvis_insights").select("id, category, kind, title, finding, evidence, impact, impact_usd, action, priority, status, updated_at")
+        .order("priority").order("updated_at", { ascending: false }).limit(25);
+      if (!include_closed) qb = qb.eq("status", "open");
+      if (since) qb = qb.gte("updated_at", since);
+      if (category) qb = qb.eq("category", category);
+      const { data, error } = await qb;
+      if (error) throw new Error(error.message);
+      const { data: research } = await crm().from("jarvis_research").select("id, topic, status, summary, created_at, finished_at")
+        .order("created_at", { ascending: false }).limit(5);
+      return {
+        data: { insights: data, recent_research: research },
+        panels: [{ type: "list", title: `Findings (${data?.length ?? 0})`, items: (data ?? []).map((i) => ({
+          title: `${i.title}${i.impact_usd ? ` · ~$${Math.round(Number(i.impact_usd)).toLocaleString()}/mo` : ""}`,
+          sub: `${i.finding}${i.action ? ` → ${i.action}` : ""}`,
+          tone: i.priority === 1 ? "bad" : i.priority === 2 ? "warn" : "info" })) }],
+      };
+    },
+  },
+
+  {
+    name: "update_insight",
+    description: "Mark a finding as acted on or dismissed (no confirmation needed).",
+    input_schema: { type: "object", properties: { id: { type: "string" }, status: { type: "string", enum: ["open", "acted", "dismissed"] } }, required: ["id", "status"] },
+    run: async ({ id, status }) => {
+      const { data, error } = await crm().from("jarvis_insights").update({ status, updated_at: new Date().toISOString() }).eq("id", id).select("title, status").single();
+      if (error) throw new Error(error.message);
+      return { data };
+    },
+  },
+
+  {
+    name: "start_research",
+    description:
+      "Kick off deep background research (runs for a few minutes while you keep talking; findings appear on the HUD and get announced). Use when Ron asks to look into / investigate / find weak spots or ideas, or when you notice something worth digging into. Give a specific topic.",
+    input_schema: { type: "object", properties: { topic: { type: "string" } }, required: ["topic"] },
+    run: async ({ topic }) => {
+      const r = await fetch(`${selfOrigin()}/api/research`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-jarvis-internal": internalToken() },
+        body: JSON.stringify({ topic, by: "jarvis" }),
+      });
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok || !j.ok) throw new Error(j.error || `research failed to start (${r.status})`);
+      return { data: { started: true, topic, note: "Running in the background; tell Ron you'll report back." } };
     },
   },
 ];

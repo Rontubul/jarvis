@@ -26,6 +26,18 @@ function secret(): string {
   return process.env.JARVIS_SECRET || createHmac("sha256", "jarvis").update(process.env.CRM_SERVICE_ROLE_KEY || "").digest("hex");
 }
 
+/** Lets Jarvis's own functions call each other (e.g. chat → background research). */
+export function internalToken(): string {
+  return createHmac("sha256", secret()).update("internal").digest("hex");
+}
+export function isInternal(req: Request): boolean {
+  return req.headers.get("x-jarvis-internal") === internalToken();
+}
+export function selfOrigin(): string {
+  const host = process.env.VERCEL_PROJECT_PRODUCTION_URL || process.env.VERCEL_URL || "localhost:3000";
+  return host.startsWith("http") ? host : `https://${host}`;
+}
+
 /** Sign a pending action so the confirm endpoint runs exactly what Jarvis proposed, and nothing else. */
 export function signAction(payload: object): string {
   const body = Buffer.from(JSON.stringify({ ...payload, exp: Date.now() + 15 * 60_000 })).toString("base64url");

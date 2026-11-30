@@ -1,10 +1,38 @@
 {
-  "functions": { "api/chat.ts": { "maxDuration": 300 }, "api/telegram.ts": { "maxDuration": 300 } },
+  "functions": {
+    "api/chat.ts": {
+      "maxDuration": 300
+    },
+    "api/telegram.ts": {
+      "maxDuration": 300
+    },
+    "api/research.ts": {
+      "maxDuration": 800
+    }
+  },
   "headers": [
-    { "source": "/(.*)", "headers": [
-      { "key": "Permissions-Policy", "value": "microphone=(self)" },
-      { "key": "X-Frame-Options", "value": "DENY" },
-      { "key": "Referrer-Policy", "value": "strict-origin-when-cross-origin" }
-    ] }
+    {
+      "source": "/(.*)",
+      "headers": [
+        {
+          "key": "Permissions-Policy",
+          "value": "microphone=(self)"
+        },
+        {
+          "key": "X-Frame-Options",
+          "value": "DENY"
+        },
+        {
+          "key": "Referrer-Policy",
+          "value": "strict-origin-when-cross-origin"
+        }
+      ]
+    }
+  ],
+  "crons": [
+    {
+      "path": "/api/research",
+      "schedule": "23 13,17,21,1 * * *"
+    }
   ]
 }
