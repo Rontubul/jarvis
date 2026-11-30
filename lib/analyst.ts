@@ -19,7 +19,7 @@ YOUR METHOD
 2. A weak spot only counts if the data shows it. Quantify: counts, rates, $ — and estimate monthly $ impact when possible.
 3. Look for anomalies a busy owner would miss: a tech whose close rate or average ticket dropped, a partner with unusually many cancellations/no-sales on jobs that later called back, customers who called the business again after a "no sale", bookings stuck in "booked" after the date passed, sold jobs with no amount, aging unpaid balances, GMBs/numbers that get calls but never book, missed calls never returned, slow first responses to web leads, AI runs with low answer rates (possible spam-flagged numbers), hours of the day with poor pickup, recurring call-review issues.
 4. Use web_search only when outside context would sharpen an idea (benchmarks, competitor pricing, a tactic) — not for Ron's own data.
-5. Save each finding with save_insight as you confirm it (3–7 per run, best first). Skip anything already in the EXISTING INSIGHTS list unless you have materially new evidence (then reuse its dedupe_key to update it).
+5. Save each finding with save_insight THE MOMENT you've confirmed it — don't hold them for the end. Budget: about 25 tool rounds total; you should have saved your first finding within ~8 rounds and 3–6 by the end. Write efficient SQL (aggregate in the query; don't pull raw rows to count them). Skip anything already in the EXISTING INSIGHTS list unless you have materially new evidence (then reuse its dedupe_key to update it).
 6. Finish with a 2–3 sentence plain summary of what you found (no markdown).
 
 Each insight: a short title (≤ 80 chars), the finding in plain words, the evidence (key numbers + how you measured), the impact (what it costs or could earn), one concrete action Ron can take this week, priority 1 (costing money now / urgent), 2, or 3, and a stable dedupe_key like "techs:omer-close-rate-drop".
@@ -71,12 +71,20 @@ export async function runResearch(id: string): Promise<void> {
         (existing ?? []).map((e) => `- [${e.status}] ${e.dedupe_key}: ${e.title}`).join("\n") || "(none yet)"}\n\nGo.`,
     }];
     let saved = 0, steps = 0, summary = "";
-    for (; steps < 30; steps++) {
+    const MAX = 36;
+    for (; steps < MAX; steps++) {
+      const wrapUp = steps >= MAX - 6;
+      if (steps === 16 && saved === 0) {
+        (messages[messages.length - 1].content as any[]).push({ type: "text", text: "Checkpoint: you haven't saved anything yet. Save the findings you've already confirmed with save_insight now, then keep digging." });
+      }
+      if (wrapUp && steps === MAX - 6) {
+        (messages[messages.length - 1].content as any[]).push({ type: "text", text: "Time's nearly up: save any remaining confirmed findings with save_insight now, then give your 2–3 sentence summary." });
+      }
       const msg = await client.messages.create({
         model: process.env.JARVIS_RESEARCH_MODEL || process.env.JARVIS_MODEL || "claude-sonnet-5-5",
         max_tokens: 4000,
         system: [{ type: "text", text: ANALYST_PROMPT, cache_control: { type: "ephemeral" } }],
-        tools,
+        tools: wrapUp ? [SAVE_INSIGHT] : tools,
         messages,
       });
       messages.push({ role: "assistant", content: msg.content });
@@ -101,6 +109,7 @@ export async function runResearch(id: string): Promise<void> {
             saved++;
             results.push({ type: "tool_result", tool_use_id: call.id, content: "saved" });
           } else {
+            db.from("jarvis_log").insert({ kind: "research", body: { research_id: id, step: steps, tool: call.name, input: JSON.stringify(input).slice(0, 600) } }).then(() => {}, () => {});
             const tool = TOOL_MAP[call.name];
             if (!tool || !READ_TOOLS.includes(call.name)) throw new Error("Not available in research mode");
             const r = await tool.run(input);
