@@ -288,7 +288,7 @@ function onSpeech(e) {
     // The mic also hears Jarvis: ignore anything that is just his own words coming back.
     if (isEcho(heardNow)) return;
     const n = contentWords(heardNow).length;
-    const urgent = /\b(stop|wait|hold on|hang on|jarvis|enough|quiet|no|actually)\b/i.test(heardNow);
+    const urgent = /\b(stop|wait|hold on|hang on|enough|quiet|no|actually)\b/i.test(heardNow) || !!findWake(heardNow);
     // While he's paused for you, one real word is enough. While he's still talking, need a bit more.
     if (state.ducked ? n >= 1 || urgent : urgent || n >= 2) bargeIn();
     else return;
@@ -309,8 +309,13 @@ function isEcho(heard) {
   const hits = h.filter((w) => spoken.has(w)).length;
   return hits / h.length >= 0.7;
 }
+// "Jarvis" as speech recognition tends to hear it. Weak sound-alikes only count at the start or after "hey/ok".
+const WAKE_STRONG = "jarvis|jarviss|jervis|jarvus|jarvas|javis|jarvi|jarv";
+const WAKE_WEAK = "travis|davis|garvis|charvis|service|harvis|chavis|jaivis|jarvie";
+const WAKE_RE = new RegExp(`\\b(?:hey|hi|hello|ok|okay|yo|ah|oi)\\s+(?:${WAKE_STRONG}|${WAKE_WEAK})\\b[,.!?]?\\s*|\\b(?:${WAKE_STRONG})\\b[,.!?]?\\s*`, "i");
+function findWake(text) { return String(text || "").match(WAKE_RE); }
 function isAwake(text) {
-  return !state.wakeWord || Date.now() < state.followUpUntil || /jarvis/i.test(text);
+  return !state.wakeWord || Date.now() < state.followUpUntil || !!findWake(text);
 }
 function pauseRecognition() { if (!rec) return; recPaused = true; try { rec.abort(); } catch {} updateMicPill(); }
 function resumeRecognition() { if (!rec || state.muted) return; recPaused = false; restartRec(); updateMicPill(); }
@@ -327,16 +332,24 @@ const NO = /^(no|nope|cancel|don't|do not|stop|negative|never ?mind)\b/i;
 
 function handleUtterance(text) {
   if (!text) return;
-  const wake = text.match(/\b(hey |ok |okay )?jarvis\b[,.!?]?\s*/i);
+  const wake = findWake(text);
   if (!wake && !isAwake(text)) return; // background conversation — ignore
   let cmd = wake ? text.slice(wake.index + wake[0].length).trim() : text;
+  if (wake && !cmd && wake.index > 0) cmd = text.slice(0, wake.index).replace(/[,\s]+$/, "").trim(); // "what do you think, Jarvis"
   if (!wake && contentWords(cmd).length === 0 && words(cmd).length < 2) return; // "uh", "hmm"
   if (!wake && Date.now() - (state.lastSpokeAt || 0) < 6000 && isEcho(cmd)) return; // his own words, heard late
   if (state.busy && !wake && words(cmd).length < 2) return; // a stray word shouldn't cancel what he's working on
   if (/^(stop|quiet|shut up|enough|wait|hold on|hang on|never ?mind|ok that's enough)\W*$/i.test(cmd)) { cancelAsk(); return stopSpeaking(); }
   if (state.pending.size && YES.test(cmd)) return confirmLatest(true);
   if (state.pending.size && NO.test(cmd)) return confirmLatest(false);
-  if (!cmd) { state.followUpUntil = Date.now() + 8000; $("heard").textContent = "Yes, sir?"; say("Sir?"); return; }
+  if (!cmd || /^(are you there|you there|you up|wake up)\W*$/i.test(cmd)) {
+    if (state.busy) return;
+    state.followUpUntil = Date.now() + 20000;
+    $("heard").textContent = "";
+    const hi = ["Yes, sir?", "Sir?", "At your service.", "I'm here.", "Go ahead."];
+    say(hi[Math.floor(Math.random() * hi.length)]);
+    return;
+  }
   ask(cmd);
 }
 
