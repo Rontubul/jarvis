@@ -134,7 +134,7 @@ export const TOOLS: ToolDef[] = [
     input_schema: { type: "object", properties: { sql: { type: "string" }, title: { type: "string", description: "Short title for the on-screen table" } }, required: ["sql"] },
     run: async ({ sql, title }) => {
       const rows = await q("crm", sql, 200);
-      return { data: rows.slice(0, 120), panels: [tablePanel(title || "CRM query", rows)] };
+      return { data: rows.slice(0, 120), panels: autoPanels(title || "CRM query", rows) };
     },
   },
 
@@ -145,7 +145,7 @@ export const TOOLS: ToolDef[] = [
     input_schema: { type: "object", properties: { sql: { type: "string" }, title: { type: "string" } }, required: ["sql"] },
     run: async ({ sql, title }) => {
       const rows = await q("portal", sql, 200);
-      return { data: rows.slice(0, 120), panels: [tablePanel(title || "AI calling query", rows)] };
+      return { data: rows.slice(0, 120), panels: autoPanels(title || "AI calling query", rows) };
     },
   },
 
@@ -291,7 +291,7 @@ export const TOOLS: ToolDef[] = [
 
   {
     name: "schedule",
-    description: "Jobs on a given local date (optionally one service area or technician): table + map.",
+    description: "THE tool for any map or schedule request ('show me today's map', 'tomorrow's jobs', 'where are the techs Thursday'): jobs on a local date (optionally one area or tech), drawn on the map with a table.",
     input_schema: { type: "object", properties: { date: { type: "string", description: "YYYY-MM-DD (default today)" }, area: { type: "string" }, tech: { type: "string" } } },
     run: async ({ date, area, tech }) => {
       const day = date || new Date().toLocaleDateString("en-CA", { timeZone: TZ });
@@ -305,9 +305,9 @@ export const TOOLS: ToolDef[] = [
       return {
         data: rows.map(({ lat, lng, ...r }: any) => r),
         panels: [
+          mapPanel(`Map · ${day}`, rows.filter((r: any) => r.lat).map((r: any) => ({ lat: r.lat, lng: r.lng, label: `${r.t} ${r.client_name} · ${r.tech}`, kind: r.tech === "UNASSIGNED" ? "target" : "job" }))),
           { type: "table", title: `Schedule ${day} (${rows.length})`, columns: ["Time", "Client", "Project", "Tech", "Area", "Status"],
             rows: rows.map((r: any) => [r.t, r.client_name, r.project_needed, r.tech, r.area, r.status]) },
-          mapPanel(`Map ${day}`, rows.filter((r: any) => r.lat).map((r: any) => ({ lat: r.lat, lng: r.lng, label: `${r.t} ${r.client_name} · ${r.tech}`, kind: r.tech === "UNASSIGNED" ? "target" : "job" }))),
         ],
       };
     },
@@ -680,6 +680,16 @@ async function applyLeadUpdate(lead_id: string, changes: Record<string, unknown>
 }
 
 /* ------------------------------------------------------------------ */
+/** Table, plus a map whenever the rows carry coordinates. */
+function autoPanels(title: string, rows: Record<string, any>[]): Panel[] {
+  const geo = rows.filter((r) => Number.isFinite(Number(r.lat)) && Number.isFinite(Number(r.lng)) && r.lat !== null);
+  const label = (r: Record<string, any>) => [r.client_name ?? r.name ?? r.client ?? "", r.appt ?? r.t ?? r.time ?? "", r.tech ?? ""].filter(Boolean).join(" · ") || "•";
+  const out: Panel[] = [];
+  if (geo.length) out.push(mapPanel(title, geo.map((r) => ({ lat: Number(r.lat), lng: Number(r.lng), label: label(r), kind: r.tech === "UNASSIGNED" || r.technician_id === null ? "target" : "job" }))));
+  out.push(tablePanel(title, rows.map(({ lat, lng, geom, ...rest }) => rest)));
+  return out;
+}
+
 function tablePanel(title: string, rows: Record<string, unknown>[]): Panel {
   const cols = rows.length ? Object.keys(rows[0]).slice(0, 8) : [];
   return {

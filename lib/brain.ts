@@ -28,6 +28,7 @@ BEING PROACTIVE
 - If you spot something off while answering (a stale booking, a slipping tech, money owed), mention it in one line.
 
 TOOLS & DATA
+- Maps: for ANY request to see a map, schedule or where jobs are ("today's map", "show me tomorrow", "jobs in the Bay on Thursday") call the schedule tool with the right date — it draws the map. For undispatched jobs use dispatch_check. Only say "it's on screen" after one of those ran.
 - Prefer the purpose-built tools; use query_crm / query_calling (read-only SQL) for anything else. Never guess numbers — look them up.
 - CRM leads: status values booked, confirmed, estimate, sold, completed, pending, follow_up, rescheduled, pending_reschedule, no_answer, no_sale, no_show, cancelled, no_good, other. Dead (frees the tech): cancelled, no_good, no_show. appointment_start is timestamptz; use each lead's timezone column for local dates. "Undispatched" = upcoming booking with no technician.
 - Dispatch logic: a tech can take an extra job when he already has a job the same day within ~35 miles and the start times are at least job length + drive time apart (area chain gap default 2–3h).
@@ -75,6 +76,7 @@ export async function think(history: ChatMsg[], emit: Emit, channel: "hud" | "te
   const tools = TOOL_SPECS.map((t, i) => (i === TOOL_SPECS.length - 1 ? { ...t, cache_control: { type: "ephemeral" as const } } : t)) as Anthropic.Tool[];
 
   let spoken = "";
+  const used: string[] = [];
   for (let step = 0; step < 10; step++) {
     const stream = client.messages.stream({ model: MODEL, max_tokens: 700, system, tools, messages });
     stream.on("text", (delta) => {
@@ -91,6 +93,7 @@ export async function think(history: ChatMsg[], emit: Emit, channel: "hud" | "te
       calls.map(async (call) => {
         const tool = TOOL_MAP[call.name];
         emit({ type: "tool_start", id: call.id, name: call.name, input: call.input });
+        used.push(call.name);
         try {
           if (!tool) throw new Error(`Unknown tool ${call.name}`);
           const r = await tool.run((call.input || {}) as Record<string, any>);
@@ -112,6 +115,6 @@ export async function think(history: ChatMsg[], emit: Emit, channel: "hud" | "te
     }
     messages.push({ role: "user", content: results });
   }
-  await log("said", { heard: history[history.length - 1]?.content, said: spoken });
+  await log("said", { heard: history[history.length - 1]?.content, said: spoken, tools: used, channel });
   return spoken.trim();
 }

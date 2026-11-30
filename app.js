@@ -582,7 +582,7 @@ function showPanel(p) {
   // maps first, then tables, then the small cards
   const rank = (n) => (n.querySelector(".map") ? 0 : n.querySelector("table") ? 1 : 2);
   [...stage.children].sort((a, b) => rank(a) - rank(b)).forEach((n) => stage.appendChild(n));
-  if (p.type === "map") requestAnimationFrame(() => drawMap(body, p));
+  if (p.type === "map") requestAnimationFrame(() => { drawMap(body, p); $("stage").scrollTop = 0; });
 }
 
 function drawMap(el, p) {
