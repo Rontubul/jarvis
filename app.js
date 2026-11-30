@@ -23,6 +23,13 @@ const state = {
   level: 0,
   spokenText: "",
   echoUntil: 0,
+  ducked: 0,
+  audioStart: 0,
+  lastSpokeAt: 0,
+  vadEcho: 0.05,
+  duckTimer: null,
+  wakeWord: localStorage.getItem("jarvis_wake") === "on",
+  bargeIn: localStorage.getItem("jarvis_barge") !== "off",
 };
 
 /* ------------------------------ auth ------------------------------ */
@@ -93,15 +100,15 @@ function pickVoice() {
 }
 speechSynthesis.onvoiceschanged = () => { voice = pickVoice(); };
 
-let speakQueue = 0, playing = false, currentAudio = null, audioCtx = null, voiceGen = 0;
+let speakQueue = 0, playing = false, currentAudio = null, currentEnd = null, audioCtx = null, voiceGen = 0;
 const playQ = [];
 
 function speakChunk(text) {
   text = String(text || "").replace(/[*_#`]/g, "").trim();
   if (!state.voiceOn || !text) return;
   speakQueue++;
-  setMode("speaking");
-  state.spokenText = (state.spokenText + " " + text).slice(-600);
+  if (!state.ducked) setMode("speaking");
+  state.spokenText = (state.spokenText + " " + text).slice(-500);
   if (state.cloudVoice) {
     // fetch right away (in parallel with earlier sentences), play in order
     const blob = api("/api/tts", { method: "POST", body: JSON.stringify({ text }) })
@@ -122,18 +129,21 @@ async function playNext() {
   const g = voiceGen;
   try {
     const b = await item.blob;
+    if (g !== voiceGen) return;
     const url = URL.createObjectURL(b);
     const a = new Audio(url);
     currentAudio = a;
     hookVoiceMeter(a);
-    await a.play();
-    await new Promise((res) => { a.onended = a.onerror = a.onpause = res; });
+    const ended = new Promise((res) => { currentEnd = res; a.onended = a.onerror = res; });
+    a.onplaying = markAudioStart;
+    if (!state.ducked) await a.play();
+    await ended;
     URL.revokeObjectURL(url);
   } catch {
-    if (state.voiceOn && speakQueue > 0) await browserSpeak(item.text); // cloud voice failed: fall back
+    if (g === voiceGen && state.voiceOn) await browserSpeak(item.text); // cloud voice failed: fall back
   }
   if (g !== voiceGen) return; // interrupted: a newer reply owns the queue now
-  currentAudio = null;
+  currentAudio = null; currentEnd = null;
   speechDone();
   playNext();
 }
@@ -145,6 +155,7 @@ function browserSpeak(text) {
     const natural = /Natural|Neural/i.test(u.voice?.name || "");
     u.rate = natural ? 1.0 : 0.96;
     u.pitch = natural ? 1.0 : 0.95;
+    u.onstart = markAudioStart;
     u.onend = u.onerror = () => res();
     speechSynthesis.speak(u);
   });
@@ -161,14 +172,19 @@ function hookVoiceMeter(a) {
   } catch { state.voiceAn = null; }
 }
 
+function markAudioStart() { if (!state.audioStart) state.audioStart = performance.now(); }
 function speechDone() {
   speakQueue = Math.max(0, speakQueue - 1);
   if (speakQueue === 0 && !state.busy) afterSpeaking();
 }
 function afterSpeaking() {
-  state.echoUntil = Date.now() + 1500; // late recognition of his last words
+  state.audioStart = 0;
+  state.lastSpokeAt = Date.now();
+  state.echoUntil = Date.now() + 2500; // late recognition of his last words
   state.followUpUntil = Date.now() + 20000; // keep the conversation going without saying "Jarvis"
   state.voiceAn = null;
+  state.ducked = 0;
+  clearTimeout(state.duckTimer);
   setMode("standby");
   resumeRecognition();
 }
@@ -177,11 +193,47 @@ function haltVoice() {
   playing = false;
   playQ.length = 0;
   speakQueue = 0;
+  state.audioStart = 0;
+  state.ducked = 0;
+  clearTimeout(state.duckTimer);
   if (currentAudio) { try { currentAudio.pause(); } catch {} }
+  if (currentEnd) { currentEnd(); currentEnd = null; }
+  currentAudio = null;
   speechSynthesis.cancel();
 }
 function stopSpeaking() { haltVoice(); if (!state.busy) afterSpeaking(); }
 function say(text) { $("said").textContent = text; speakChunk(text); if (!state.voiceOn) afterSpeaking(); }
+
+/* Interrupting: the moment your voice is louder than his leak into the mic, he pauses (ducks) and listens.
+   If real words from you come through, he stops for good and takes your request; if it was just a noise, he carries on. */
+function duck() {
+  if (state.ducked || speakQueue === 0) return;
+  state.ducked = Date.now();
+  if (currentAudio) { try { currentAudio.pause(); } catch {} } else speechSynthesis.pause();
+  setMode("listening");
+  $("heard").textContent = "…";
+  clearTimeout(state.duckTimer);
+  state.duckTimer = setTimeout(unduck, 1800);
+}
+function unduck() {
+  if (!state.ducked) return;
+  state.ducked = 0;
+  state.vadEcho = Math.min(0.6, (state.vadEcho || 0.05) * 1.5); // that was a noise: need louder next time
+  if ($("heard").textContent === "…") $("heard").textContent = "";
+  if (speakQueue > 0) {
+    if (currentAudio) currentAudio.play().catch(() => {}); else speechSynthesis.resume();
+    setMode("speaking");
+  }
+}
+/** You really are talking over him: he stops for good and listens to you. */
+function bargeIn() {
+  if (!speakQueue && !state.ducked) return;
+  haltVoice();
+  state.followUpUntil = Date.now() + 20000;
+  state.echoUntil = Date.now() + 800;
+  setMode("listening");
+  addActivity("info", "Interrupted — listening");
+}
 
 // Speak streamed text sentence by sentence so Jarvis starts talking right away.
 function makeSentenceSpeaker() {
@@ -198,65 +250,72 @@ function makeSentenceSpeaker() {
 
 /* ------------------------------ voice in ------------------------------ */
 const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
-let rec = null, recWanted = false, recPaused = false;
+let rec = null, recWanted = false, recPaused = false, recRunning = false;
 
 function startRecognition() {
-  if (!SR) { $("mic-state").textContent = "NO MIC (use Chrome)"; return; }
+  if (!SR) { $("mic-state").textContent = "NO MIC (use Chrome/Edge)"; return; }
   rec = new SR();
   rec.continuous = true;
   rec.interimResults = true;
+  rec.maxAlternatives = 1;
   rec.lang = "en-US";
   recWanted = true;
-  rec.onstart = () => updateMicPill();
-  rec.onend = () => { updateMicPill(); if (recWanted && !recPaused && !state.muted) setTimeout(() => { try { rec.start(); } catch {} }, 250); };
-  rec.onerror = (e) => { if (e.error === "not-allowed") { $("mic-state").textContent = "MIC BLOCKED"; recWanted = false; } };
-  rec.onresult = (e) => {
-    let interim = "", final = "";
-    for (let i = e.resultIndex; i < e.results.length; i++) {
-      const t = e.results[i][0].transcript;
-      if (e.results[i].isFinal) final += t; else interim += t;
-    }
-    const heardNow = (final || interim).trim();
-    const jarvisTalking = speakQueue > 0 || Date.now() < state.echoUntil;
-
-    if (jarvisTalking) {
-      // The mic also hears Jarvis. Ignore anything that is just his own words coming back.
-      if (!heardNow || isEcho(heardNow)) return;
-      const n = words(heardNow).length;
-      const urgent = /\b(stop|wait|hold on|hang on|jarvis|enough|quiet|no no)\b/i.test(heardNow);
-      if (!(urgent || n >= 3 || (final && n >= 2))) return; // too short to be sure it's you
-      if (speakQueue > 0) bargeIn();
-    }
-
-    const awake = Date.now() < state.followUpUntil;
-    if (interim && (awake || /jarvis/i.test(interim))) { $("heard").textContent = interim; setMode("listening"); }
-    if (final) handleUtterance(final.trim());
+  rec.onstart = () => { recRunning = true; updateMicPill(); };
+  // Chrome ends recognition after silences/timeouts: restart at once so nothing you say is lost.
+  rec.onend = () => { recRunning = false; updateMicPill(); if (recWanted && !recPaused && !state.muted) restartRec(); };
+  rec.onerror = (e) => {
+    if (e.error === "not-allowed" || e.error === "service-not-allowed") { $("mic-state").textContent = "MIC BLOCKED"; recWanted = false; }
   };
-  try { rec.start(); } catch {}
+  rec.onresult = onSpeech;
+  restartRec();
 }
+function restartRec() { if (recRunning) return; try { rec.start(); } catch { setTimeout(() => { try { if (!recRunning) rec.start(); } catch {} }, 120); } }
+
+function onSpeech(e) {
+  let interim = "", final = "";
+  for (let i = e.resultIndex; i < e.results.length; i++) {
+    const t = e.results[i][0].transcript;
+    if (e.results[i].isFinal) final += t; else interim += t;
+  }
+  const heardNow = (final || interim).trim();
+  if (!heardNow) return;
+  const jarvisTalking = speakQueue > 0 || state.ducked || Date.now() < state.echoUntil;
+
+  if (jarvisTalking) {
+    // The mic also hears Jarvis: ignore anything that is just his own words coming back.
+    if (isEcho(heardNow)) return;
+    const n = contentWords(heardNow).length;
+    const urgent = /\b(stop|wait|hold on|hang on|jarvis|enough|quiet|no|actually)\b/i.test(heardNow);
+    // While he's paused for you, one real word is enough. While he's still talking, need a bit more.
+    if (state.ducked ? n >= 1 || urgent : urgent || n >= 2) bargeIn();
+    else return;
+  }
+
+  if (interim && isAwake(interim)) { $("heard").textContent = interim; if (state.mode !== "thinking") setMode("listening"); }
+  if (final) handleUtterance(final.trim());
+}
+
+const STOP = new Set("a an the and or but so to of in on at for with is are was were be it its it's i you he she we they this that these those there here what which who how do does did can could would should will just yeah yes ok okay oh um uh like me my your our".split(" "));
 function words(t) { return String(t || "").toLowerCase().replace(/[^a-z0-9' ]+/g, " ").split(/\s+/).filter(Boolean); }
+function contentWords(t) { return words(t).filter((w) => !STOP.has(w)); }
 /** True when what the mic heard is mostly words Jarvis just said (his voice leaking into the mic). */
 function isEcho(heard) {
-  const h = words(heard);
-  if (!h.length) return true;
-  const spoken = new Set(words(state.spokenText));
+  const h = contentWords(heard);
+  if (!h.length) return words(heard).length < 3; // only filler words: treat as noise unless it's a real phrase
+  const spoken = new Set(contentWords(state.spokenText));
   const hits = h.filter((w) => spoken.has(w)).length;
-  return hits / h.length >= 0.6;
+  return hits / h.length >= 0.7;
 }
-/** You started talking over Jarvis: he goes quiet immediately and listens. */
-function bargeIn() {
-  haltVoice();
-  state.followUpUntil = Date.now() + 20000;
-  setMode("listening");
-  addActivity("info", "Interrupted — listening");
+function isAwake(text) {
+  return !state.wakeWord || Date.now() < state.followUpUntil || /jarvis/i.test(text);
 }
 function pauseRecognition() { if (!rec) return; recPaused = true; try { rec.abort(); } catch {} updateMicPill(); }
-function resumeRecognition() { if (!rec || state.muted) return; recPaused = false; try { rec.start(); } catch {} updateMicPill(); }
+function resumeRecognition() { if (!rec || state.muted) return; recPaused = false; restartRec(); updateMicPill(); }
 function updateMicPill() {
   const p = $("mic-state");
   if (!SR) return;
   if (state.muted) { p.textContent = "MUTED"; p.className = "pill warn"; }
-  else if (recPaused) { p.textContent = "MIC PAUSED"; p.className = "pill"; }
+  else if (recPaused || !recRunning) { p.textContent = "MIC …"; p.className = "pill"; }
   else { p.textContent = "LISTENING"; p.className = "pill on"; }
 }
 
@@ -266,10 +325,11 @@ const NO = /^(no|nope|cancel|don't|do not|stop|negative|never ?mind)\b/i;
 function handleUtterance(text) {
   if (!text) return;
   const wake = text.match(/\b(hey |ok |okay )?jarvis\b[,.!?]?\s*/i);
-  const awake = Date.now() < state.followUpUntil;
-  if (!wake && !awake) return; // background conversation — ignore
+  if (!wake && !isAwake(text)) return; // background conversation — ignore
   let cmd = wake ? text.slice(wake.index + wake[0].length).trim() : text;
-  if (state.busy && !wake && words(cmd).length < 2) return; // a stray "uh" shouldn't cancel what he's working on
+  if (!wake && contentWords(cmd).length === 0 && words(cmd).length < 2) return; // "uh", "hmm"
+  if (!wake && Date.now() - (state.lastSpokeAt || 0) < 6000 && isEcho(cmd)) return; // his own words, heard late
+  if (state.busy && !wake && words(cmd).length < 2) return; // a stray word shouldn't cancel what he's working on
   if (/^(stop|quiet|shut up|enough|wait|hold on|hang on|never ?mind|ok that's enough)\W*$/i.test(cmd)) { cancelAsk(); return stopSpeaking(); }
   if (state.pending.size && YES.test(cmd)) return confirmLatest(true);
   if (state.pending.size && NO.test(cmd)) return confirmLatest(false);
@@ -277,23 +337,45 @@ function handleUtterance(text) {
   ask(cmd);
 }
 
-/* ------------------------------ mic meter (drives the core) ------------------------------ */
+/* ------------------------------ mic meter: drives the core + voice interruption ------------------------------ */
 async function startMeter() {
   try {
-    const stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } });
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: false } });
     const ctx = new AudioContext();
     const an = ctx.createAnalyser();
-    an.fftSize = 256;
-    ctx.createMediaStreamSource(stream).connect(an);
-    const buf = new Uint8Array(an.frequencyBinCount);
-    const tick = () => {
+    an.fftSize = 512;
+    // voice band only (cuts hum and hiss)
+    const hp = ctx.createBiquadFilter(); hp.type = "highpass"; hp.frequency.value = 120;
+    const lp = ctx.createBiquadFilter(); lp.type = "lowpass"; lp.frequency.value = 3800;
+    ctx.createMediaStreamSource(stream).connect(hp); hp.connect(lp); lp.connect(an);
+    const buf = new Uint8Array(an.fftSize);
+    let last = performance.now(), over = 0, quiet = 0.03;
+    state.vadEcho = 0.05;
+    const tick = (now) => {
+      const dt = Math.min(100, now - last); last = now;
       an.getByteTimeDomainData(buf);
       let s = 0;
       for (const v of buf) s += ((v - 128) / 128) ** 2;
-      state.level = Math.min(1, Math.sqrt(s / buf.length) * 4);
+      const lvl = Math.min(1, Math.sqrt(s / buf.length) * 4);
+      state.level = lvl;
+      const since = state.audioStart ? now - state.audioStart : -1;
+      if (speakQueue > 0 && since >= 0 && since < 900) {
+        // first moments of his voice: learn how loud it leaks into your mic
+        state.vadEcho = Math.max(state.vadEcho * 0.92, lvl);
+        over = 0;
+      } else if (speakQueue > 0 && since >= 900 && !state.ducked && !state.muted && state.bargeIn) {
+        // then react when your voice is clearly louder than his leak
+        if (lvl < state.vadEcho * 1.5) state.vadEcho = state.vadEcho * 0.98 + lvl * 0.02;
+        const thr = Math.max(quiet * 3, state.vadEcho * 2.0, 0.12);
+        over = lvl > thr ? over + dt : Math.max(0, over - dt * 0.6);
+        if (over > 200) { over = 0; duck(); }
+      } else {
+        over = 0;
+        if (speakQueue === 0) quiet = quiet * 0.995 + lvl * 0.005; // room noise when nobody's talking
+      }
       requestAnimationFrame(tick);
     };
-    tick();
+    requestAnimationFrame(tick);
   } catch { /* no mic meter; recognition may still work */ }
 }
 
@@ -642,7 +724,7 @@ requestAnimationFrame(draw);
 
 /* ------------------------------ chrome ------------------------------ */
 setInterval(() => {
-  $("listen-hint").classList.toggle("on", Date.now() < state.followUpUntil && state.mode === "standby" && !state.muted && !!rec);
+  $("listen-hint").classList.toggle("on", state.mode === "standby" && !state.muted && !!rec && (!state.wakeWord || Date.now() < state.followUpUntil));
 }, 300);
 setInterval(() => {
   $("clock").textContent = new Date().toLocaleString("en-US", { weekday: "short", month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", second: "2-digit" }).toUpperCase();
@@ -660,6 +742,14 @@ function toggleVoice() {
   $("voice-btn").classList.toggle("warn", !state.voiceOn);
   if (!state.voiceOn) stopSpeaking();
 }
+function toggleWake() {
+  state.wakeWord = !state.wakeWord;
+  localStorage.setItem("jarvis_wake", state.wakeWord ? "on" : "off");
+  $("wake-btn").textContent = state.wakeWord ? "WAKE WORD ON" : "WAKE WORD OFF";
+  $("wake-btn").classList.toggle("on", state.wakeWord);
+}
+$("wake-btn").onclick = toggleWake;
+$("wake-btn").textContent = state.wakeWord ? "WAKE WORD ON" : "WAKE WORD OFF";
 $("mute-btn").onclick = toggleMute;
 $("tg-btn").onclick = async () => {
   const a = addActivity("run", "Connecting Telegram");
@@ -677,6 +767,7 @@ document.addEventListener("keydown", (e) => {
   if (e.target.tagName === "INPUT") return;
   if (e.key === "m" || e.key === "M") toggleMute();
   else if (e.key === "v" || e.key === "V") toggleVoice();
+  else if (e.key === "w" || e.key === "W") toggleWake();
   else if (e.key === "Escape") stopSpeaking();
   else if (e.key === " ") { e.preventDefault(); state.followUpUntil = Date.now() + 10000; $("heard").textContent = "Listening…"; setMode("listening"); }
 });
