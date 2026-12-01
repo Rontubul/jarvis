@@ -91,7 +91,7 @@ async function handle(u: any) {
     const reply = await think([...past, { role: "user", content: text }], (ev) => {
       if (ev.type === "panel") panels.push(ev.panel as Panel);
       if (ev.type === "pending") pendings.push(ev.pending as Pending);
-    }, "telegram");
+    }, "telegram", { chatId });
     await remember(chatId, "user", text);
     await remember(chatId, "assistant", reply || "(done)");
     const extra = panelsToText(panels);
@@ -117,7 +117,7 @@ async function handleTeam(m: any, chatId: number, text: string) {
   const me = (await botUsername()).toLowerCase();
   const mentioned = me && text.toLowerCase().includes("@" + me);
   const repliedToMe = m.reply_to_message?.from?.is_bot && (m.reply_to_message?.from?.username || "").toLowerCase() === me;
-  const called = /^\s*(hey\s+|ok\s+)?jarvis\b/i.test(text);
+  const called = /\bjarvis\b/i.test(text);
   if (!mentioned && !repliedToMe && !called) return;
   if (m.voice || m.audio) return;
   const clean = text.replace(new RegExp("@" + me, "ig"), "").trim();
@@ -128,7 +128,7 @@ async function handleTeam(m: any, chatId: number, text: string) {
   try {
     const past = await history(chatId, 12);
     const content = `[${who}] ${clean}`;
-    const reply = await think([...past, { role: "user", content }], (ev) => { if (ev.type === "panel") panels.push(ev.panel as Panel); }, "team");
+    const reply = await think([...past, { role: "user", content }], (ev) => { if (ev.type === "panel") panels.push(ev.panel as Panel); }, "team", { chatId });
     await remember(chatId, "user", content);
     await remember(chatId, "assistant", reply || "(done)");
     const extra = panelsToText(panels.filter((p) => p.type !== "map"));

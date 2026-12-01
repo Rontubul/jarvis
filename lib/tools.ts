@@ -1,5 +1,6 @@
 import { crm, portal, q, lit, isUuid, log } from "./db";
 import { signAction, internalToken, selfOrigin } from "./auth";
+import { teamReport, REPORT_KINDS } from "./reports";
 
 /* ------------------------------------------------------------------ *
  * What the HUD can draw. Every tool may return one or more panels.
@@ -635,6 +636,69 @@ export const TOOLS: ToolDef[] = [
       const j = await r.json().catch(() => ({}));
       if (!r.ok || !j.ok) throw new Error(j.error || `research failed to start (${r.status})`);
       return { data: { started: true, topic, note: "Running in the background; tell Ron you'll report back." } };
+    },
+  },
+
+  {
+    name: "set_reminder",
+    description:
+      "Schedule a Telegram reminder (to the team group or to Ron). It can include live sections pulled at send time: missed_calls, inbox (web/LSA leads needing reply), training (latest call coaching), schedule, followups. Use for 'remind the girls tomorrow at 9 about missed calls and website forms', 'every weekday at 8am post the inbox'. Times are Pacific.",
+    input_schema: { type: "object", properties: {
+      to: { type: "string", enum: ["team", "me", "here"], description: "team group, Ron's private chat, or the chat this was asked in (default)" },
+      time: { type: "string", description: "HH:MM 24h Pacific, e.g. 09:00" },
+      date: { type: "string", description: "YYYY-MM-DD for a one-time reminder (omit for 'next time this hour comes')" },
+      repeat: { type: "string", enum: ["once", "daily", "weekdays"] },
+      message: { type: "string", description: "Short note to include, e.g. 'Call back every missed call before 10am'" },
+      include: { type: "array", items: { type: "string", enum: [...REPORT_KINDS] } },
+      __chat: { type: "number" },
+    }, required: ["time"] },
+    run: async ({ to, time, date, repeat, message, include, __chat }) => {
+      if (!/^\d{1,2}:\d{2}$/.test(String(time))) throw new Error("time must be HH:MM");
+      const settings = async (k: string) => (await crm().from("jarvis_settings").select("value").eq("key", k).maybeSingle()).data?.value as number | undefined;
+      const chat = to === "team" ? await settings("telegram_team_chat") : to === "me" ? await settings("telegram_owner_chat") : (__chat ?? (await settings("telegram_team_chat")));
+      if (!chat) throw new Error(to === "me" ? "Ron's Telegram isn't paired yet" : "No team group is connected yet");
+      const rep = repeat || "once";
+      const { data: nextAt, error: e1 } = await crm().rpc("jarvis_next_at", { p_time: time, p_repeat: rep, p_after: new Date().toISOString(), p_date: date || null });
+      if (e1 || !nextAt) throw new Error(e1?.message || "Couldn't work out when to send it");
+      const { data, error } = await crm().from("jarvis_reminders").insert({
+        chat_id: chat, message: message || "", include: (include || []).filter((k: string) => (REPORT_KINDS as readonly string[]).includes(k)),
+        repeat: rep, time_local: time, next_at: nextAt, created_by: "jarvis",
+      }).select("id, next_at, repeat, include, message").single();
+      if (error) throw new Error(error.message);
+      return { data: { scheduled: data, first_send_pacific: new Date(nextAt as string).toLocaleString("en-US", { timeZone: TZ, weekday: "long", month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }) } };
+    },
+  },
+
+  {
+    name: "list_reminders",
+    description: "List scheduled Telegram reminders (team group and Ron's chat).",
+    input_schema: { type: "object", properties: {} },
+    run: async () => {
+      const { data } = await crm().from("jarvis_reminders").select("id, repeat, time_local, next_at, include, message").eq("active", true).order("next_at");
+      return { data, panels: [{ type: "list", title: `Reminders (${data?.length ?? 0})`, items: (data ?? []).map((r) => ({
+        title: `${r.repeat} · ${String(r.time_local).slice(0, 5)} PT${r.message ? ` — ${r.message}` : ""}`,
+        sub: `next ${fmt(r.next_at)}${r.include?.length ? ` · includes ${r.include.join(", ")}` : ""}`, tone: "info" as const })) }] };
+    },
+  },
+
+  {
+    name: "cancel_reminder",
+    description: "Stop a scheduled reminder (get its id from list_reminders).",
+    input_schema: { type: "object", properties: { id: { type: "string" } }, required: ["id"] },
+    run: async ({ id }) => {
+      const { data, error } = await crm().from("jarvis_reminders").update({ active: false }).eq("id", id).select("id").single();
+      if (error) throw new Error(error.message);
+      return { data: { cancelled: data.id } };
+    },
+  },
+
+  {
+    name: "team_report",
+    description: "Live team report text: missed_calls, inbox, training, schedule, followups — the same content reminders send.",
+    input_schema: { type: "object", properties: { include: { type: "array", items: { type: "string", enum: [...REPORT_KINDS] } } }, required: ["include"] },
+    run: async ({ include }) => {
+      const text = await teamReport(include || []);
+      return { data: text, panels: [{ type: "text", title: "Team report", body: text }] };
     },
   },
 ];

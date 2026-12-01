@@ -1,6 +1,7 @@
 import { json } from "../lib/auth";
 import { q, crm, portal } from "../lib/db";
 import { tg, teamChat, getSetting, setSetting, TG_TOKEN } from "../lib/telegram";
+import { teamReport } from "../lib/reports";
 
 const TZ = "America/Los_Angeles";
 const fmt = (ts: string) => new Date(ts).toLocaleString("en-US", { timeZone: TZ, weekday: "short", hour: "numeric", minute: "2-digit" });
@@ -11,12 +12,13 @@ export async function GET(req: Request): Promise<Response> {
   const secret = process.env.CRON_SECRET;
   if (secret && req.headers.get("authorization") !== `Bearer ${secret}`) return json({ error: "no" }, 401);
   if (!TG_TOKEN()) return json({ skipped: "no telegram" });
+  const fired = await fireReminders();
   const chat = await teamChat();
-  if (!chat) return json({ skipped: "team group not paired" });
+  if (!chat) return json({ skipped: "team group not paired", fired });
 
   const nowIso = new Date().toISOString();
   const since = (await getSetting<string>("alerts_since")) || nowIso;
-  if (Date.now() - new Date(since).getTime() < 60_000) return json({ skipped: "ran recently" });
+  if (Date.now() - new Date(since).getTime() < 60_000) return json({ skipped: "ran recently", fired });
   await setSetting("alerts_since", nowIso);
   const sent: string[] = [];
 
@@ -103,5 +105,27 @@ export async function GET(req: Request): Promise<Response> {
     sent.push("brief");
   }
 
-  return json({ ok: true, since, sent });
+  return json({ ok: true, since, sent, fired });
+}
+
+async function fireReminders(): Promise<number> {
+  const db = crm();
+  const { data: due } = await db.from("jarvis_reminders").select("*").eq("active", true).lte("next_at", new Date().toISOString()).limit(20);
+  let n = 0;
+  for (const r of due ?? []) {
+    // claim it first so overlapping cron runs can't double-send
+    const next = r.repeat === "once" ? null
+      : (await db.rpc("jarvis_next_at", { p_time: r.time_local, p_repeat: r.repeat, p_after: new Date(Date.now() + 60_000).toISOString(), p_date: null })).data;
+    const { data: claimed } = await db.from("jarvis_reminders")
+      .update({ last_sent_at: new Date().toISOString(), ...(next ? { next_at: next } : { active: false }) })
+      .eq("id", r.id).eq("next_at", r.next_at).select("id");
+    if (!claimed?.length) continue;
+    try {
+      const body = r.include?.length ? await teamReport(r.include) : "";
+      const text = ["⏰ Reminder" + (r.message ? `: ${r.message}` : ""), body].filter(Boolean).join("\n\n");
+      await tg("sendMessage", { chat_id: r.chat_id, text: text.slice(0, 4000) });
+      n++;
+    } catch { /* keep going */ }
+  }
+  return n;
 }
