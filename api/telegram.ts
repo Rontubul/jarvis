@@ -2,7 +2,7 @@ import { waitUntil } from "@vercel/functions";
 import { think } from "../lib/brain";
 import { executeConfirmed, Panel, Pending } from "../lib/tools";
 import { verifyAction } from "../lib/auth";
-import { tg, webhookSecret, ownerChat, getSetting, setSetting, storePending, takePending, panelsToText, history, remember, TG_TOKEN } from "../lib/telegram";
+import { tg, webhookSecret, ownerChat, teamChat, botUsername, getSetting, setSetting, storePending, takePending, panelsToText, history, remember, TG_TOKEN } from "../lib/telegram";
 
 export const config = { maxDuration: 300 };
 
@@ -47,6 +47,23 @@ async function handle(u: any) {
   const chatId: number = m.chat.id;
   const text: string = (m.text || m.caption || "").trim();
 
+  // Pairing the team group: /start <code> sent by the "add to group" link
+  if (/^\/start(@\w+)?\s/.test(text) && (m.chat.type === "group" || m.chat.type === "supergroup")) {
+    const code = text.split(/\s+/)[1];
+    const pair = await getSetting<{ code: string; exp: number }>("telegram_team_pair");
+    if (code && pair && pair.code === code && pair.exp > Date.now()) {
+      await setSetting("telegram_team_chat", chatId);
+      await setSetting("telegram_team_pair", { code: "", exp: 0 });
+      return tg("sendMessage", { chat_id: chatId, text:
+        "Hi team, Jarvis here. I'll post new web and LSA leads and missed calls nobody returned, plus a schedule summary every morning.\n\nAsk me anything by mentioning me or replying to my message, for example:\n- what's booked tomorrow in the Bay Area?\n- any tech near 24320 Barn Owl Ct Salinas on Tuesday?\n- which leads still need a reply?\n- mark Chris Clark as confirmed" });
+    }
+    return;
+  }
+
+  // Team group: answer when mentioned, replied to, or addressed as "Jarvis"
+  const team = await teamChat();
+  if (team && chatId === team) return handleTeam(m, chatId, text);
+
   // Pairing: /start <code> from the link on the HUD
   if (text.startsWith("/start")) {
     const code = text.split(/\s+/)[1];
@@ -87,6 +104,35 @@ async function handle(u: any) {
         reply_markup: { inline_keyboard: [[{ text: "✔ Confirm", callback_data: `y:${id}` }, { text: "✖ Cancel", callback_data: `n:${id}` }]] },
       });
     }
+  } catch (e: any) {
+    await tg("sendMessage", { chat_id: chatId, text: `⚠ ${e?.message || e}` });
+  } finally {
+    clearInterval(typing);
+  }
+}
+
+
+async function handleTeam(m: any, chatId: number, text: string) {
+  if (!text || m.from?.is_bot) return;
+  const me = (await botUsername()).toLowerCase();
+  const mentioned = me && text.toLowerCase().includes("@" + me);
+  const repliedToMe = m.reply_to_message?.from?.is_bot && (m.reply_to_message?.from?.username || "").toLowerCase() === me;
+  const called = /^\s*(hey\s+|ok\s+)?jarvis\b/i.test(text);
+  if (!mentioned && !repliedToMe && !called) return;
+  if (m.voice || m.audio) return;
+  const clean = text.replace(new RegExp("@" + me, "ig"), "").trim();
+  const who = [m.from?.first_name, m.from?.last_name].filter(Boolean).join(" ") || "Team member";
+  await tg("sendChatAction", { chat_id: chatId, action: "typing" });
+  const typing = setInterval(() => tg("sendChatAction", { chat_id: chatId, action: "typing" }), 4500);
+  const panels: Panel[] = [];
+  try {
+    const past = await history(chatId, 12);
+    const content = `[${who}] ${clean}`;
+    const reply = await think([...past, { role: "user", content }], (ev) => { if (ev.type === "panel") panels.push(ev.panel as Panel); }, "team");
+    await remember(chatId, "user", content);
+    await remember(chatId, "assistant", reply || "(done)");
+    const extra = panelsToText(panels.filter((p) => p.type !== "map"));
+    await tg("sendMessage", { chat_id: chatId, reply_to_message_id: m.message_id, text: [reply || "Done.", extra].filter(Boolean).join("\n\n").slice(0, 4000) });
   } catch (e: any) {
     await tg("sendMessage", { chat_id: chatId, text: `⚠ ${e?.message || e}` });
   } finally {

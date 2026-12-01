@@ -1,5 +1,5 @@
 import { requireOwner, json } from "../lib/auth";
-import { tg, webhookSecret, newPairCode, ownerChat, TG_TOKEN } from "../lib/telegram";
+import { tg, webhookSecret, newPairCode, ownerChat, teamChat, TG_TOKEN } from "../lib/telegram";
 
 /** Called from the HUD: points the bot's webhook at this deployment and returns a one-time pairing link. */
 export async function POST(req: Request): Promise<Response> {
@@ -16,6 +16,12 @@ export async function POST(req: Request): Promise<Response> {
     drop_pending_updates: true,
   });
   if (!hook.ok) return json({ error: `Webhook failed: ${hook.description || "unknown"}` }, 400);
-  const code = await newPairCode();
+  const { mode } = ((await req.json().catch(() => ({}))) || {}) as { mode?: string };
+  if (mode === "team") {
+    const code = await newPairCode("team");
+    // startgroup link: Telegram lets you pick the group, adds the bot and sends /start <code> there
+    return json({ ok: true, bot: me.result.username, paired: !!(await teamChat()), link: `https://t.me/${me.result.username}?startgroup=${code}` });
+  }
+  const code = await newPairCode("owner");
   return json({ ok: true, bot: me.result.username, paired: !!(await ownerChat()), link: `https://t.me/${me.result.username}?start=${code}` });
 }

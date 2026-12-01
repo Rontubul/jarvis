@@ -784,6 +784,16 @@ function toggleWake() {
 $("wake-btn").onclick = toggleWake;
 $("wake-btn").textContent = state.wakeWord ? "WAKE WORD ON" : "WAKE WORD OFF";
 $("mute-btn").onclick = toggleMute;
+$("team-btn").onclick = async () => {
+  const a = addActivity("run", "Preparing team group link");
+  try {
+    const r = await api("/api/telegram-setup", { method: "POST", body: JSON.stringify({ mode: "team" }) }).then((x) => x.json());
+    if (r.error) throw new Error(r.error);
+    finishActivity(a, true);
+    showPanel({ type: "text", title: "Team group", body: `${r.paired ? "A team group is already connected — using this link moves Jarvis to the group you pick.\n\n" : ""}1. Open this link (on the phone/computer where you're in the team group).\n2. Pick the team group — Telegram adds Jarvis and connects it automatically.\n3. Jarvis says hi in the group. Link works for 30 minutes:\n${r.link}` });
+    window.open(r.link, "_blank");
+  } catch (e) { finishActivity(a, false, e.message); }
+};
 $("tg-btn").onclick = async () => {
   const a = addActivity("run", "Connecting Telegram");
   try {

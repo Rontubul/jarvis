@@ -30,10 +30,20 @@ export async function ownerChat(): Promise<number | null> {
   return getSetting<number>("telegram_owner_chat");
 }
 
-export async function newPairCode(): Promise<string> {
-  const code = randomBytes(9).toString("base64url");
-  await setSetting("telegram_pair", { code, exp: Date.now() + 30 * 60_000 });
+export async function newPairCode(kind: "owner" | "team" = "owner"): Promise<string> {
+  const code = randomBytes(9).toString("base64url").replace(/[^A-Za-z0-9]/g, "x");
+  await setSetting(kind === "team" ? "telegram_team_pair" : "telegram_pair", { code, exp: Date.now() + 30 * 60_000 });
   return code;
+}
+export async function teamChat(): Promise<number | null> {
+  return getSetting<number>("telegram_team_chat");
+}
+let botUser: string | null = null;
+export async function botUsername(): Promise<string> {
+  if (botUser) return botUser;
+  const me = await tg("getMe", {});
+  botUser = me?.result?.username || "";
+  return botUser!;
 }
 
 export async function storePending(token: string, summary: string): Promise<string> {
